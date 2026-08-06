@@ -10,7 +10,7 @@ from PySide6.QtGui import (
     QPainter,
     QPen,
 )
-from PySide6.QtWidgets import QMenu, QWidget
+from PySide6.QtWidgets import QMenu, QSizePolicy, QWidget
 
 from app.constants import (
     PROJECT_BADGE_COLORS,
@@ -40,8 +40,8 @@ class DayTimelineWidget(QWidget):
         self._template_names: dict[str, str] = {}
         self.left_gutter = 76
         self.top_padding = 16
-        self.minimum_block_width = 240
-        self.maximum_block_width = 280
+        self.minimum_block_width = 90
+        self.maximum_block_width = 1200
         self.right_padding = 24
         self.slot_height = 30
         self.handle_size = 8
@@ -53,6 +53,11 @@ class DayTimelineWidget(QWidget):
         self._preview_start: int | None = None
         self._preview_end: int | None = None
         self._selected_block_id: str | None = None
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumWidth(
+            self.left_gutter + self.minimum_block_width + self.right_padding
+        )
+        self.setMinimumHeight(self._timeline_height())
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
 
@@ -78,13 +83,16 @@ class DayTimelineWidget(QWidget):
         self.update()
 
     def sizeHint(self) -> QSize:
-        total_slots = ((TIMELINE_END_HOUR - TIMELINE_START_HOUR) * 60) // SLOT_MINUTES
-        height = self.top_padding * 2 + total_slots * self.slot_height
-        width = self.left_gutter + self.maximum_block_width + self.right_padding
-        return QSize(width, height)
+        width = self.left_gutter + 260 + self.right_padding
+        return QSize(width, self._timeline_height())
 
     def minimumSizeHint(self) -> QSize:
-        return self.sizeHint()
+        width = self.left_gutter + self.minimum_block_width + self.right_padding
+        return QSize(width, self._timeline_height())
+
+    def _timeline_height(self) -> int:
+        total_slots = ((TIMELINE_END_HOUR - TIMELINE_START_HOUR) * 60) // SLOT_MINUTES
+        return self.top_padding * 2 + total_slots * self.slot_height
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -450,11 +458,21 @@ class DayTimelineWidget(QWidget):
         self, painter: QPainter, rect: QRect, block: TimeBlock
     ) -> None:
         content_rect = rect.adjusted(8, 6, -8, -6)
-        badge_rect = self._draw_project_badge(painter, content_rect, block.project_number)
+        badge_rect = None
+        if content_rect.width() >= 190:
+            badge_rect = self._draw_project_badge(
+                painter,
+                content_rect,
+                block.project_number,
+            )
         if badge_rect is not None:
             content_rect.setRight(max(content_rect.left(), badge_rect.left() - 8))
 
-        project_line = self._project_name_for_block(block) or block.project_number
+        project_name = self._project_name_for_block(block)
+        if badge_rect is None and project_name:
+            project_line = f"{block.project_number} · {project_name}"
+        else:
+            project_line = project_name or block.project_number
         self._draw_elided_block_lines(
             painter,
             content_rect,

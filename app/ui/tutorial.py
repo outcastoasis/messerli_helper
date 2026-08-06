@@ -632,9 +632,9 @@ class TutorialController(QObject):
             TutorialStep(
                 title="Ausfüllen in Messerli",
                 description=(
-                    "Mit diesem Button startest du die Übertragung nach Messerli. "
-                    "Nach dem Klick wählst du zuerst im Messerli-Fenster das erste "
-                    "leere Auftragsfeld aus und bestätigst erst danach mit OK."
+                    "Klicke danach in Messerli auf das erste leere Auftragsfeld. "
+                    "Das Ausfüllen startet automatisch; alternativ bleibt der "
+                    "manuelle Start verfügbar."
                 ),
                 host_resolver=lambda: self.window,
                 target_resolver=self._fill_target,

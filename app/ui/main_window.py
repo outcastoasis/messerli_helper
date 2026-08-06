@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
     QCalendarWidget,
     QCheckBox,
     QDateEdit,
+    QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -51,6 +53,7 @@ from app.services.update_service import (
     UpdateError,
 )
 from app.ui.block_editor import BlockEditorDialog
+from app.ui.responsive import target_window_height
 from app.ui.template_panel import ProjectTemplatesWidget
 from app.ui.timeline_widget import DayTimelineWidget
 from app.ui.tutorial import TutorialController
@@ -67,6 +70,10 @@ logger = logging.getLogger(__name__)
 
 
 class MainWindow(QMainWindow):
+    COMPACT_LAYOUT_BREAKPOINT = 720
+    SIDEBAR_MINIMUM_WIDTH = 350
+    SIDEBAR_PREFERRED_WIDTH = 400
+
     def __init__(
         self,
         service: DayService,
@@ -110,12 +117,28 @@ class MainWindow(QMainWindow):
         self._calendar_selected_date = QDate.currentDate()
 
         self.setWindowTitle(APP_NAME)
-        self.resize(920, 920)
-        self.setMinimumSize(720, 820)
+        self.setMinimumSize(500, 560)
+        self._fit_initial_size_to_display()
         self._build_ui()
         self._load_day(self.current_date)
         if self.updater is not None:
             QTimer.singleShot(1500, self._check_for_updates_in_background)
+
+    def _fit_initial_size_to_display(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        available_width = (
+            screen.availableGeometry().width() if screen is not None else 1280
+        )
+        available_height = (
+            screen.availableGeometry().height() if screen is not None else 800
+        )
+        target_width = min(920, max(self.minimumWidth(), available_width - 48))
+        target_height = target_window_height(
+            920,
+            self.minimumHeight(),
+            available_height,
+        )
+        self.resize(target_width, target_height)
 
     def closeEvent(self, event) -> None:
         if (
@@ -168,6 +191,7 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self._update_responsive_layout()
         self._position_day_action_status()
         self._position_lunch_expenses_notice()
 
@@ -178,25 +202,36 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(16, 16, 16, 16)
         main_layout.setSpacing(14)
 
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(10)
+        self.toolbar_layout = QGridLayout()
+        self.toolbar_layout.setHorizontalSpacing(10)
+        self.toolbar_layout.setVerticalSpacing(8)
+        self._toolbar_layout_mode = ""
+
+        self.brand_widget = QWidget()
+        brand_layout = QHBoxLayout(self.brand_widget)
+        brand_layout.setContentsMargins(0, 0, 0, 0)
+        brand_layout.setSpacing(10)
         title = QLabel(APP_NAME)
         title.setObjectName("WindowTitle")
-        toolbar.addWidget(title)
+        brand_layout.addWidget(title)
         version_label = QLabel(f"v{__version__}")
         version_label.setObjectName("VersionBadge")
-        toolbar.addWidget(version_label)
+        brand_layout.addWidget(version_label)
+
+        self.app_actions_widget = QWidget()
+        app_actions_layout = QHBoxLayout(self.app_actions_widget)
+        app_actions_layout.setContentsMargins(0, 0, 0, 0)
+        app_actions_layout.setSpacing(10)
         self.update_button = QPushButton("Nach Updates suchen")
         self.update_button.setObjectName("UpdateButton")
         self.update_button.setCursor(Qt.PointingHandCursor)
         self.update_button.clicked.connect(self._check_for_updates_manually)
         self.update_button.setEnabled(self.updater is not None)
-        toolbar.addWidget(self.update_button)
+        app_actions_layout.addWidget(self.update_button)
         self.tutorial_button = QPushButton("Einführung")
         self.tutorial_button.setCursor(Qt.PointingHandCursor)
         self.tutorial_button.clicked.connect(self.start_tutorial)
-        toolbar.addWidget(self.tutorial_button)
-        toolbar.addStretch()
+        app_actions_layout.addWidget(self.tutorial_button)
 
         self.date_edit = QDateEdit()
         self.date_edit.setCalendarPopup(True)
@@ -253,11 +288,17 @@ class MainWindow(QMainWindow):
         date_nav_layout.addWidget(self.date_edit)
         date_nav_layout.addWidget(next_day_button)
 
-        toolbar.addWidget(QLabel("Datum"))
-        toolbar.addWidget(date_nav_widget)
-        toolbar.addWidget(today_button)
-        toolbar.addWidget(self.copy_paste_button)
-        main_layout.addLayout(toolbar)
+        self.date_actions_widget = QWidget()
+        date_actions_layout = QHBoxLayout(self.date_actions_widget)
+        date_actions_layout.setContentsMargins(0, 0, 0, 0)
+        date_actions_layout.setSpacing(8)
+        date_actions_layout.addWidget(QLabel("Datum"))
+        date_actions_layout.addWidget(date_nav_widget)
+        date_actions_layout.addWidget(today_button)
+        date_actions_layout.addWidget(self.copy_paste_button)
+
+        main_layout.addLayout(self.toolbar_layout)
+        self._update_toolbar_layout(force=True)
 
         self.day_action_status_label = QLabel("", self)
         self.day_action_status_label.setObjectName("ToolbarStatusLabel")
@@ -277,8 +318,9 @@ class MainWindow(QMainWindow):
         )
         self.lunch_expenses_notice_label.setVisible(False)
 
-        splitter = QSplitter(Qt.Horizontal)
-        main_layout.addWidget(splitter, stretch=1)
+        self.main_splitter = QSplitter(Qt.Horizontal)
+        self.main_splitter.setChildrenCollapsible(False)
+        main_layout.addWidget(self.main_splitter, stretch=1)
 
         self.timeline = DayTimelineWidget()
         self.timeline.set_templates(self.templates)
@@ -293,51 +335,59 @@ class MainWindow(QMainWindow):
         timeline_container = QWidget()
         timeline_layout = QVBoxLayout(timeline_container)
         timeline_layout.setContentsMargins(0, 0, 0, 0)
-        timeline_layout.setSpacing(10)
-        timeline_help = QLabel(
-            "Drag erstellt neue Blöcke. Doppelklick bearbeitet. Kontextmenü löscht oder teilt."
+        timeline_layout.setSpacing(8)
+        self.timeline_title = QLabel("Tagesplanung")
+        self.timeline_title.setObjectName("PanelTitle")
+        self.timeline_title.setToolTip(
+            "Ziehen: neuer Block · Doppelklick: bearbeiten · Rechtsklick: Aktionen"
         )
-        timeline_help.setObjectName("HelpText")
-        timeline_help.setWordWrap(True)
-        timeline_layout.addWidget(timeline_help)
+        timeline_layout.addWidget(self.timeline_title)
 
         self.timeline_scroll = QScrollArea()
-        self.timeline_scroll.setWidgetResizable(False)
-        self.timeline_scroll.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        self.timeline_scroll.setWidgetResizable(True)
+        self.timeline_scroll.setAlignment(Qt.AlignTop)
         self.timeline_scroll.setWidget(self.timeline)
         timeline_layout.addWidget(self.timeline_scroll, stretch=1)
-        splitter.addWidget(timeline_container)
+        self.main_splitter.addWidget(timeline_container)
         self.timeline_container = timeline_container
         QTimer.singleShot(0, self._scroll_timeline_to_default_hour)
 
         sidebar = QWidget()
         sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        sidebar_layout.setContentsMargins(0, 0, 6, 0)
         sidebar_layout.setSpacing(12)
 
         self.templates_widget = ProjectTemplatesWidget()
         self.templates_widget.setObjectName("TemplatesPanel")
         self.templates_widget.set_templates(self.templates)
         self.templates_widget.templates_changed.connect(self._templates_updated)
-        sidebar_layout.addWidget(self.templates_widget, stretch=4)
+        sidebar_layout.addWidget(self.templates_widget)
 
         validation_group = QGroupBox("Validierung")
         self.validation_group = validation_group
         self.validation_group.setObjectName("ValidationGroup")
         validation_layout = QVBoxLayout(validation_group)
         validation_layout.setContentsMargins(10, 14, 10, 10)
+        self.validation_summary_label = QLabel("Keine Fehler")
+        self.validation_summary_label.setObjectName("ValidationSummary")
+        validation_layout.addWidget(self.validation_summary_label)
         self.validation_list = QListWidget()
         self.validation_list.setObjectName("ValidationList")
-        self.validation_list.setMinimumHeight(100)
-        self.validation_list.setMaximumHeight(140)
+        self.validation_list.setFocusPolicy(Qt.NoFocus)
+        self.validation_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.validation_list.setMinimumHeight(36)
+        self.validation_list.setMaximumHeight(106)
+        self.validation_list.setVisible(False)
         validation_layout.addWidget(self.validation_list)
         sidebar_layout.addWidget(validation_group)
 
-        productivity_group = QGroupBox("Produktivzeit")
+        productivity_group = QGroupBox("Zeitbilanz")
         self.productivity_group = productivity_group
-        productivity_layout = QVBoxLayout(productivity_group)
+        productivity_layout = QGridLayout(productivity_group)
         productivity_layout.setContentsMargins(10, 14, 10, 10)
-        self.productive_time_label = QLabel("Produktiv: 0:00")
+        productivity_layout.setHorizontalSpacing(10)
+        productivity_layout.setVerticalSpacing(6)
+        self.productive_time_label = QLabel("Ist: 0:00")
         self.productive_target_label = QLabel("Soll: 0:00")
         self.productive_difference_label = QLabel("Differenz: 0:00")
         self.productive_difference_label.setObjectName("DifferenceLabel")
@@ -347,13 +397,20 @@ class MainWindow(QMainWindow):
         self.fill_difference_button.clicked.connect(
             self._fill_productive_difference_now
         )
-        productivity_layout.addWidget(self.productive_time_label)
-        productivity_layout.addWidget(self.productive_target_label)
-        difference_layout = QHBoxLayout()
-        difference_layout.setContentsMargins(0, 0, 0, 0)
-        difference_layout.addWidget(self.productive_difference_label, stretch=1)
-        difference_layout.addWidget(self.fill_difference_button)
-        productivity_layout.addLayout(difference_layout)
+        productivity_layout.addWidget(self.productive_time_label, 0, 0)
+        productivity_layout.addWidget(
+            self.productive_target_label,
+            0,
+            1,
+            alignment=Qt.AlignRight,
+        )
+        productivity_layout.addWidget(self.productive_difference_label, 1, 0)
+        productivity_layout.addWidget(
+            self.fill_difference_button,
+            1,
+            1,
+            alignment=Qt.AlignRight,
+        )
         sidebar_layout.addWidget(productivity_group)
 
         controls_group = QGroupBox("Automation")
@@ -410,10 +467,17 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(controls_group)
         sidebar_layout.addStretch()
 
-        splitter.addWidget(sidebar)
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([470, 430])
+        self.sidebar_scroll = QScrollArea()
+        self.sidebar_scroll.setObjectName("SidebarScroll")
+        self.sidebar_scroll.setWidgetResizable(True)
+        self.sidebar_scroll.setFrameShape(QFrame.NoFrame)
+        self.sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.sidebar_scroll.setMinimumWidth(self.SIDEBAR_MINIMUM_WIDTH)
+        self.sidebar_scroll.setWidget(sidebar)
+        self.main_splitter.addWidget(self.sidebar_scroll)
+        self.main_splitter.setStretchFactor(0, 1)
+        self.main_splitter.setStretchFactor(1, 0)
+        self.main_splitter.setSizes([400, self.SIDEBAR_PREFERRED_WIDTH])
 
         self.setStyleSheet(
             """
@@ -438,9 +502,11 @@ class MainWindow(QMainWindow):
                 font-size: 11px;
                 font-weight: 600;
             }
-            QLabel#HelpText {
-                color: #475569;
-                padding: 0 2px 2px 2px;
+            QLabel#PanelTitle {
+                color: #0F172A;
+                font-size: 15px;
+                font-weight: 700;
+                padding: 0 2px;
             }
             QLabel#ToolbarStatusLabel {
                 color: #475569;
@@ -465,6 +531,14 @@ class MainWindow(QMainWindow):
             }
             QLabel#DifferenceLabel {
                 font-weight: 700;
+            }
+            QLabel#ValidationSummary {
+                color: #166534;
+                background: #F0FDF4;
+                border: 1px solid #BBF7D0;
+                border-radius: 8px;
+                padding: 7px 10px;
+                font-weight: 600;
             }
             QGroupBox {
                 border: 1px solid #D7DFEC;
@@ -571,6 +645,10 @@ class MainWindow(QMainWindow):
                 color: #0F172A;
                 font-weight: 600;
             }
+            QPushButton#FillDifferenceButton {
+                min-height: 26px;
+                padding: 4px 10px;
+            }
             QPushButton#PrimaryButton:hover {
                 background: #BAE6FD;
                 border-color: #0284C7;
@@ -623,9 +701,112 @@ class MainWindow(QMainWindow):
                 margin: 8px 0;
                 border-radius: 3px;
             }
+            QScrollArea#SidebarScroll {
+                border: none;
+                border-radius: 0;
+                padding: 0;
+                background: transparent;
+            }
             """
         )
+        self._update_responsive_layout(force=True)
+        QTimer.singleShot(0, lambda: self._update_responsive_layout(force=True))
         self._create_tutorial_controller()
+
+    def _update_responsive_layout(self, *, force: bool = False) -> None:
+        self._update_toolbar_layout(force=force)
+        if not hasattr(self, "main_splitter"):
+            return
+
+        compact = self.width() < self.COMPACT_LAYOUT_BREAKPOINT
+        orientation = Qt.Vertical if compact else Qt.Horizontal
+        if not force and self.main_splitter.orientation() == orientation:
+            return
+
+        self.main_splitter.setOrientation(orientation)
+        available = (
+            self.main_splitter.height()
+            if compact
+            else self.main_splitter.width()
+        )
+        if available <= 0:
+            return
+        if compact:
+            first_size = round(available * 0.55)
+            sizes = [first_size, max(1, available - first_size)]
+        else:
+            minimum_timeline_width = self.timeline.minimumSizeHint().width()
+            sidebar_size = min(
+                self.SIDEBAR_PREFERRED_WIDTH,
+                max(
+                    self.SIDEBAR_MINIMUM_WIDTH,
+                    available - minimum_timeline_width,
+                ),
+            )
+            sizes = [max(1, available - sidebar_size), sidebar_size]
+        self.main_splitter.setSizes(sizes)
+
+    def _update_toolbar_layout(self, *, force: bool = False) -> None:
+        if not hasattr(self, "toolbar_layout"):
+            return
+
+        available_width = max(0, self.centralWidget().width() - 32)
+        spacing = self.toolbar_layout.horizontalSpacing()
+        brand_width = self.brand_widget.sizeHint().width()
+        app_actions_width = self.app_actions_widget.sizeHint().width()
+        date_actions_width = self.date_actions_widget.sizeHint().width()
+        wide_required_width = (
+            brand_width + app_actions_width + date_actions_width + (spacing * 2)
+        )
+        medium_required_width = brand_width + app_actions_width + spacing
+
+        if available_width >= wide_required_width:
+            mode = "wide"
+        elif available_width >= medium_required_width:
+            mode = "medium"
+        else:
+            mode = "narrow"
+        if not force and mode == self._toolbar_layout_mode:
+            return
+
+        for widget in (
+            self.brand_widget,
+            self.app_actions_widget,
+            self.date_actions_widget,
+        ):
+            self.toolbar_layout.removeWidget(widget)
+
+        self.toolbar_layout.addWidget(self.brand_widget, 0, 0, Qt.AlignLeft)
+        if mode == "wide":
+            self.toolbar_layout.addWidget(
+                self.app_actions_widget, 0, 1, Qt.AlignRight
+            )
+            self.toolbar_layout.addWidget(
+                self.date_actions_widget, 0, 2, Qt.AlignRight
+            )
+        elif mode == "medium":
+            self.toolbar_layout.addWidget(
+                self.app_actions_widget, 0, 1, Qt.AlignRight
+            )
+            self.toolbar_layout.addWidget(
+                self.date_actions_widget, 1, 0, 1, 2, Qt.AlignRight
+            )
+        else:
+            self.toolbar_layout.addWidget(
+                self.app_actions_widget, 1, 0, Qt.AlignLeft
+            )
+            self.toolbar_layout.addWidget(
+                self.date_actions_widget, 2, 0, Qt.AlignLeft
+            )
+        self.toolbar_layout.setColumnStretch(1, 0)
+        self.toolbar_layout.setColumnStretch(2, 0)
+        self.toolbar_layout.setColumnStretch(0, 1)
+        self._toolbar_layout_mode = mode
+
+    def _sidebar_tutorial_target(self, widget: QWidget | None) -> QWidget | None:
+        if widget is not None and hasattr(self, "sidebar_scroll"):
+            self.sidebar_scroll.ensureWidgetVisible(widget, 0, 24)
+        return widget
 
     def _build_calendar_widget(self) -> QCalendarWidget:
         calendar = QCalendarWidget(self)
@@ -676,13 +857,23 @@ class MainWindow(QMainWindow):
             preferences=self.preferences,
             templates=lambda: self.templates,
             save_preferences=self._save_preferences_only,
-            project_list_target=lambda: self.templates_widget.list_widget,
-            product_target=lambda: self.productivity_group,
-            template_target=lambda: getattr(self.templates_widget, "form_group", None),
+            project_list_target=lambda: self._sidebar_tutorial_target(
+                self.templates_widget.list_widget
+            ),
+            product_target=lambda: self._sidebar_tutorial_target(
+                self.productivity_group
+            ),
+            template_target=lambda: self._sidebar_tutorial_target(
+                getattr(self.templates_widget, "form_group", None)
+            ),
             timeline_target=lambda: self.timeline_scroll,
-            validation_target=lambda: self.validation_group,
-            fill_target=lambda: self.fill_button,
-            lunch_expenses_target=lambda: self.lunch_expenses_checkbox,
+            validation_target=lambda: self._sidebar_tutorial_target(
+                self.validation_group
+            ),
+            fill_target=lambda: self._sidebar_tutorial_target(self.fill_button),
+            lunch_expenses_target=lambda: self._sidebar_tutorial_target(
+                self.lunch_expenses_checkbox
+            ),
         )
 
     def _save_preferences_only(self) -> None:
@@ -752,10 +943,17 @@ class MainWindow(QMainWindow):
         )
         self.validation_list.clear()
         if issues:
+            self.validation_summary_label.setVisible(False)
+            self.validation_list.setVisible(True)
             for issue in issues:
                 self.validation_list.addItem(issue.message)
+            visible_validation_rows = min(max(self.validation_list.count(), 1), 3)
+            self.validation_list.setFixedHeight(
+                46 + ((visible_validation_rows - 1) * 30)
+            )
         else:
-            self.validation_list.addItem("Keine Validierungsfehler.")
+            self.validation_list.setVisible(False)
+            self.validation_summary_label.setVisible(True)
         self.validation_list.setProperty("hasIssues", validation_state)
         self.validation_list.style().unpolish(self.validation_list)
         self.validation_list.style().polish(self.validation_list)
@@ -763,7 +961,7 @@ class MainWindow(QMainWindow):
 
         summary = self.service.productive_time_summary(self.current_date, self.blocks)
         self.productive_time_label.setText(
-            f"Produktiv: {format_duration_minutes(summary.productive_minutes)}"
+            f"Ist: {format_duration_minutes(summary.productive_minutes)}"
         )
         self.productive_target_label.setText(
             f"Soll: {format_duration_minutes(summary.target_minutes)}"
@@ -1174,10 +1372,7 @@ class MainWindow(QMainWindow):
             self.blocks,
             include_lunch_expenses=self.lunch_expenses_checkbox.isChecked(),
         )
-        message = (
-            "Bitte jetzt das erste leere Auftragsfeld in Messerli anklicken.\n\n"
-            "Nach dem Bestätigen startet ein 3-Sekunden-Countdown. ESC bricht sofort ab."
-        )
+        message = self._fill_target_instructions()
         confirmed, target_window = self._confirm_fill_target(message)
         if not confirmed:
             return
@@ -1309,6 +1504,8 @@ class MainWindow(QMainWindow):
         dialog.setText(message)
         dialog.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
         dialog.setDefaultButton(QMessageBox.Ok)
+        dialog.button(QMessageBox.Ok).setText("Manuell starten")
+        dialog.button(QMessageBox.Cancel).setText("Abbrechen")
 
         tracked_window: dict[str, int | None] = {"handle": None}
         auto_confirmed = {"value": False}
@@ -1331,6 +1528,16 @@ class MainWindow(QMainWindow):
 
         confirmed = dialog.exec() == QMessageBox.Ok
         return confirmed, tracked_window["handle"]
+
+    @staticmethod
+    def _fill_target_instructions() -> str:
+        return (
+            "Bitte das erste leere Auftragsfeld in Messerli anklicken.\n\n"
+            "Danach startet das Ausfüllen automatisch.\n\n"
+            "Falls nichts passiert: „Manuell starten“ wählen und das Feld "
+            "während des Countdowns anklicken.\n\n"
+            "ESC bricht den Vorgang ab."
+        )
 
     def _restore_external_window(self, window_handle: int) -> None:
         if activate_window(window_handle):

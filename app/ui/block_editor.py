@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from datetime import date
-from PySide6.QtCore import QPoint, QRect, QSize, QSignalBlocker, Qt
+from PySide6.QtCore import QPoint, QRect, QSize, QSignalBlocker, Qt, QTimer
+from PySide6.QtGui import QFontMetrics, QIcon
 from PySide6.QtWidgets import (
+    QApplication,
+    QBoxLayout,
     QComboBox,
     QDialog,
     QFrame,
@@ -14,6 +17,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -34,6 +38,7 @@ from app.constants import (
 from app.models.preferences import AppPreferences
 from app.models.project_template import ProjectTemplate
 from app.models.time_block import TimeBlock
+from app.ui.responsive import target_window_height
 from app.utils.time_utils import minutes_to_time_text, parse_time_text
 from app.utils.paths import get_bundle_dir
 
@@ -146,6 +151,8 @@ class FlowLayout(QLayout):
 
 
 class BlockEditorDialog(QDialog):
+    CONTENT_HEIGHT_BUFFER = 16
+
     def __init__(
         self,
         block: TimeBlock,
@@ -173,6 +180,9 @@ class BlockEditorDialog(QDialog):
             BLOCK_TYPE_COMPENSATION: [],
         }
         self._selected_remark = self.block.remark
+        self._selected_remark_by_type: dict[str, str] = {}
+        self._active_block_type: str | None = None
+        self._remark_group_widgets: dict[str, QWidget] = {}
         self.custom_remark_edit: QLineEdit | None = None
         self.custom_remark_row: QWidget | None = None
         self.remark_section_widget: QWidget | None = None
@@ -182,11 +192,27 @@ class BlockEditorDialog(QDialog):
 
     def _build_ui(self) -> None:
         self.setObjectName("BlockEditorDialog")
-        self.setMinimumWidth(392)
+        self.setMinimumSize(360, 360)
+        self.setMaximumWidth(740)
         self.setStyleSheet(self._dialog_stylesheet())
 
-        main_layout = QVBoxLayout(self)
-        main_layout.setSizeConstraint(QLayout.SetFixedSize)
+        dialog_layout = QVBoxLayout(self)
+        dialog_layout.setContentsMargins(0, 0, 0, 0)
+        dialog_layout.setSpacing(0)
+
+        self.content_scroll = QScrollArea()
+        self.content_scroll.setObjectName("DialogScroll")
+        self.content_scroll.setWidgetResizable(True)
+        self.content_scroll.setFrameShape(QFrame.NoFrame)
+        self.content_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        dialog_layout.addWidget(self.content_scroll, stretch=1)
+
+        self.content_widget = QWidget()
+        self.content_widget.setObjectName("PanelSurface")
+        self.content_scroll.setWidget(self.content_widget)
+
+        main_layout = QVBoxLayout(self.content_widget)
+        main_layout.setSizeConstraint(QLayout.SetDefaultConstraint)
         main_layout.setContentsMargins(18, 14, 18, 12)
         main_layout.setSpacing(12)
 
@@ -200,35 +226,110 @@ class BlockEditorDialog(QDialog):
         self.block_type_combo.addItem("Kompensation", BLOCK_TYPE_COMPENSATION)
         main_layout.addWidget(self.block_type_combo)
 
-        main_layout.addWidget(self._create_section_label("Typ"))
-        main_layout.addWidget(self._build_type_selector())
+        type_area = QWidget()
+        type_area.setObjectName("PanelSurface")
+        type_area_layout = QVBoxLayout(type_area)
+        type_area_layout.setContentsMargins(0, 0, 0, 0)
+        type_area_layout.setSpacing(10)
+        type_area_layout.addWidget(self._create_section_label("Typ"))
+        self.type_selector_widget = self._build_type_selector()
+        type_area_layout.addWidget(self.type_selector_widget)
+        main_layout.addWidget(type_area)
 
+        self.project_time_widget = QWidget()
+        self.project_time_widget.setObjectName("PanelSurface")
+        self.project_time_layout = QBoxLayout(
+            QBoxLayout.LeftToRight,
+            self.project_time_widget,
+        )
+        self.project_time_layout.setContentsMargins(0, 0, 0, 0)
+        self.project_time_layout.setSpacing(18)
+
+        self.project_area = QWidget()
+        self.project_area.setObjectName("PanelSurface")
+        project_area_layout = QVBoxLayout(self.project_area)
+        project_area_layout.setContentsMargins(0, 0, 0, 0)
+        project_area_layout.setSpacing(10)
         self.project_section_label = self._create_section_label("Projekt")
         self.project_section_widget = self._build_project_section()
-        main_layout.addWidget(self.project_section_label)
-        main_layout.addWidget(self.project_section_widget)
+        self.no_project_field = QLineEdit("Kein Projekt erforderlich")
+        self.no_project_field.setObjectName("UnavailableProjectField")
+        self.no_project_field.setReadOnly(True)
+        self.no_project_field.setEnabled(False)
+        self.no_project_field.setFocusPolicy(Qt.NoFocus)
+        project_area_layout.addWidget(self.project_section_label)
+        project_area_layout.addWidget(self.project_section_widget)
+        project_area_layout.addWidget(self.no_project_field)
+        project_area_layout.addStretch()
 
-        main_layout.addWidget(self._create_section_label("Zeitraum"))
-        main_layout.addWidget(self._build_time_section())
+        self.time_area = QWidget()
+        self.time_area.setObjectName("PanelSurface")
+        time_area_layout = QVBoxLayout(self.time_area)
+        time_area_layout.setContentsMargins(0, 0, 0, 0)
+        time_area_layout.setSpacing(10)
+        self.time_section_label = self._create_section_label("Zeit")
+        time_area_layout.addWidget(self.time_section_label)
+        self.time_section_widget = self._build_time_section()
+        time_area_layout.addWidget(self.time_section_widget)
+        time_area_layout.addStretch()
 
+        self.project_time_layout.addWidget(self.project_area, stretch=1)
+        self.project_time_layout.addWidget(self.time_area, stretch=1)
+        main_layout.addWidget(self.project_time_widget)
         main_layout.addWidget(self._create_divider())
 
-        main_layout.addWidget(self._create_section_label("Bemerkung"))
+        self._details_layout_mode = ""
+
+        self.remark_area = QWidget()
+        self.remark_area.setObjectName("PanelSurface")
+        remark_area_layout = QVBoxLayout(self.remark_area)
+        remark_area_layout.setContentsMargins(0, 0, 0, 0)
+        remark_area_layout.setSpacing(10)
+        self.remark_section_label = self._create_section_label("Bemerkungen")
         self.remark_section_widget = self._build_remark_section()
-        main_layout.addWidget(self.remark_section_widget)
+        remark_area_layout.addWidget(self.remark_section_label)
+        remark_area_layout.addWidget(self.remark_section_widget)
+        remark_area_layout.addStretch()
 
-        if not self.is_new:
-            main_layout.addWidget(self._create_divider())
-            main_layout.addLayout(self._build_extra_actions())
+        main_layout.addWidget(self.remark_area)
 
-        main_layout.addWidget(self._create_divider())
-        main_layout.addLayout(self._build_footer())
+        main_layout.addStretch()
+
+        self.footer_widget = QWidget()
+        self.footer_widget.setObjectName("DialogFooter")
+        footer_layout = QVBoxLayout(self.footer_widget)
+        footer_layout.setContentsMargins(18, 8, 18, 12)
+        footer_layout.setSpacing(8)
+        footer_layout.addWidget(self._create_divider())
+        footer_layout.addLayout(self._build_footer())
+        dialog_layout.addWidget(self.footer_widget)
 
         self.project_combo.activated.connect(self._apply_template_selection)
         self.project_combo.editTextChanged.connect(self._update_project_button_state)
         self.block_type_combo.currentIndexChanged.connect(self._update_ui_for_type)
         self.start_edit.currentTextChanged.connect(self._update_duration_badge)
         self.end_edit.currentTextChanged.connect(self._update_duration_badge)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_form_layout()
+
+    def _update_form_layout(self) -> None:
+        if not hasattr(self, "project_time_layout") or not hasattr(
+            self, "work_remark_groups_layout"
+        ):
+            return
+        mode = "horizontal" if self.width() >= 650 else "vertical"
+        if mode == self._details_layout_mode:
+            return
+        direction = (
+            QBoxLayout.LeftToRight
+            if mode == "horizontal"
+            else QBoxLayout.TopToBottom
+        )
+        self.project_time_layout.setDirection(direction)
+        self.work_remark_groups_layout.setDirection(direction)
+        self._details_layout_mode = mode
 
     def _load_initial_state(self) -> None:
         if self.block.project_number:
@@ -256,7 +357,47 @@ class BlockEditorDialog(QDialog):
         self._update_duration_badge()
         if self._selected_remark:
             self._select_remark(self._selected_remark)
-        self.adjustSize()
+        self._fit_to_available_screen()
+
+    def _fit_to_available_screen(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        available = (
+            screen.availableGeometry()
+            if screen is not None
+            else QRect(0, 0, 800, 800)
+        )
+        target_width = min(720, max(360, available.width() - 48))
+        self.resize(target_width, 560)
+        self._update_form_layout()
+        self._resize_to_content_height()
+
+    def _resize_to_content_height(self) -> None:
+        if not hasattr(self, "content_widget") or not hasattr(self, "footer_widget"):
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        available_height = (
+            screen.availableGeometry().height() if screen is not None else 800
+        )
+        content_layout = self.content_widget.layout()
+        content_layout.invalidate()
+        content_layout.activate()
+        desired_height = (
+            content_layout.sizeHint().height()
+            + self.footer_widget.sizeHint().height()
+            + self.CONTENT_HEIGHT_BUFFER
+        )
+        if (
+            hasattr(self, "block_type_combo")
+            and self.block_type_combo.currentData()
+            in {BLOCK_TYPE_BREAK, BLOCK_TYPE_COMPENSATION}
+        ):
+            desired_height += 24
+        target_height = target_window_height(
+            desired_height,
+            self.minimumHeight(),
+            available_height,
+        )
+        self.resize(self.width(), target_height)
 
     def _build_header(self) -> QWidget:
         header = QWidget()
@@ -308,6 +449,11 @@ class BlockEditorDialog(QDialog):
         self.project_combo.setObjectName("ProjectCombo")
         self.project_combo.setEditable(True)
         self.project_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.project_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.project_combo.setMinimumContentsLength(16)
+        self.project_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.project_combo.addItem("")
         for template in self.templates:
             self.project_combo.addItem(template.display_label(), template.id)
@@ -323,19 +469,22 @@ class BlockEditorDialog(QDialog):
         favorite_layout.setContentsMargins(0, 0, 0, 0)
         favorite_layout.setSpacing(8)
         for template in self._favorite_templates():
-            button = QPushButton(template.project_number)
+            button = QPushButton()
             button.setObjectName("ChipButton")
             button.setCheckable(True)
-            button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-            button.setMinimumWidth(
-                max(
-                    64,
-                    button.fontMetrics().horizontalAdvance(template.project_number)
-                    + 24,
-                )
+            button.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+            selected_font = button.font()
+            selected_font.setBold(True)
+            selected_metrics = QFontMetrics(selected_font)
+            button_text = selected_metrics.elidedText(
+                template.project_number,
+                Qt.ElideMiddle,
+                104,
             )
-            if template.display_name:
-                button.setToolTip(template.display_label())
+            button.setText(button_text)
+            reserved_width = selected_metrics.horizontalAdvance(button_text) + 30
+            button.setFixedWidth(min(140, max(64, reserved_width)))
+            button.setToolTip(template.display_label())
             button.clicked.connect(
                 lambda checked=False, template_id=template.id: self._apply_template_by_id(
                     template_id
@@ -389,7 +538,7 @@ class BlockEditorDialog(QDialog):
         self.duration_badge = QLabel("")
         self.duration_badge.setObjectName("DurationBadge")
         self.duration_badge.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-        layout.addWidget(self.duration_badge, alignment=Qt.AlignLeft)
+        layout.addWidget(self.duration_badge, alignment=Qt.AlignHCenter)
 
         return container
 
@@ -400,156 +549,189 @@ class BlockEditorDialog(QDialog):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        self._add_remark_group(
-            layout,
-            BLOCK_TYPE_WORK,
-            "Projektleiter",
-            WORK_REMARKS[:3],
-            columns=3,
+        self.work_remark_groups_widget = QWidget()
+        self.work_remark_groups_widget.setObjectName("PanelSurface")
+        self.work_remark_groups_layout = QBoxLayout(
+            QBoxLayout.LeftToRight,
+            self.work_remark_groups_widget,
         )
-        self._add_remark_group(
-            layout,
-            BLOCK_TYPE_WORK,
-            "Sys",
-            WORK_REMARKS[3:7],
-            columns=4,
+        self.work_remark_groups_layout.setContentsMargins(0, 0, 0, 0)
+        self.work_remark_groups_layout.setSpacing(12)
+        for title, remarks in (
+            ("Projektleiter", WORK_REMARKS[:3]),
+            ("Sys", WORK_REMARKS[3:7]),
+            ("Event", WORK_REMARKS[7:10]),
+        ):
+            section = self._create_remark_group(
+                title,
+                remarks,
+                vertical_buttons=True,
+            )
+            self._remark_group_widgets[title] = section
+            self.work_remark_groups_layout.addWidget(section, stretch=1)
+        layout.addWidget(self.work_remark_groups_widget)
+        self._remark_sections[BLOCK_TYPE_WORK].append(
+            self.work_remark_groups_widget
         )
-        self._add_remark_group(
-            layout,
-            BLOCK_TYPE_WORK,
-            "Event",
-            WORK_REMARKS[7:10],
-            columns=3,
-        )
+
         self._add_general_remark_row(layout)
-        self._add_remark_group(
-            layout,
-            BLOCK_TYPE_BREAK,
+        pause_section = self._create_remark_group(
             "Pause",
             BREAK_REMARKS,
-            columns=2,
+            large_buttons=True,
+            show_label=False,
         )
-        self._add_remark_group(
-            layout,
-            BLOCK_TYPE_COMPENSATION,
+        layout.addWidget(pause_section)
+        self._remark_sections[BLOCK_TYPE_BREAK].append(pause_section)
+        compensation_section = self._create_remark_group(
             "Kompensation",
             COMPENSATION_REMARKS,
-            columns=1,
+            large_buttons=True,
+            show_label=False,
+        )
+        layout.addWidget(compensation_section)
+        self._remark_sections[BLOCK_TYPE_COMPENSATION].append(
+            compensation_section
         )
 
         return container
 
-    def _add_remark_group(
+    def _create_remark_group(
         self,
-        parent_layout: QVBoxLayout,
-        block_type: str,
         title: str,
         remarks: list[str],
-        columns: int,
-    ) -> None:
+        *,
+        vertical_buttons: bool = False,
+        large_buttons: bool = False,
+        show_label: bool = True,
+    ) -> QWidget:
         section = QWidget()
         section.setObjectName("PanelSurface")
         section_layout = QVBoxLayout(section)
         section_layout.setContentsMargins(0, 0, 0, 0)
         section_layout.setSpacing(6)
 
-        label = QLabel(title.upper())
-        label.setObjectName("GroupLabel")
-        section_layout.addWidget(label)
+        if show_label:
+            label = QLabel(title.upper())
+            label.setObjectName("GroupLabel")
+            section_layout.addWidget(label)
 
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(8)
+        if vertical_buttons:
+            button_layout: QLayout = QVBoxLayout()
+            button_layout.setContentsMargins(0, 0, 0, 0)
+            button_layout.setSpacing(6)
+        elif large_buttons:
+            button_layout = QHBoxLayout()
+            button_layout.setContentsMargins(0, 0, 0, 0)
+            button_layout.setSpacing(18)
+        else:
+            button_layout = FlowLayout()
+            button_layout.setContentsMargins(0, 0, 0, 0)
+            button_layout.setSpacing(8)
 
-        for index, remark in enumerate(remarks):
-            button = QPushButton(self._remark_button_text(remark))
-            button.setObjectName("RemarkButton")
+        assets_dir = get_bundle_dir() / "app" / "ui" / "assets"
+        large_button_icons = {
+            "Mittag": assets_dir / "utensils.svg",
+            "Pause": assets_dir / "coffee.svg",
+            COMPENSATION_REMARK: assets_dir / "refresh-cw.svg",
+        }
+        for remark in remarks:
+            button_text = self._remark_button_text(remark)
+            button = QPushButton(button_text)
+            button.setObjectName(
+                "LargeRemarkButton" if large_buttons else "RemarkButton"
+            )
+            if large_buttons and remark in large_button_icons:
+                button.setIcon(QIcon(str(large_button_icons[remark])))
+                button.setIconSize(QSize(20, 20))
             button.setCheckable(True)
+            button.setSizePolicy(
+                QSizePolicy.Expanding
+                if vertical_buttons or large_buttons
+                else QSizePolicy.Preferred,
+                QSizePolicy.Fixed,
+            )
             button.clicked.connect(
                 lambda checked=False, value=remark: self._select_remark(value)
             )
             self._remark_buttons[remark] = button
-            grid.addWidget(button, index // columns, index % columns)
+            if large_buttons:
+                button_layout.addWidget(button, 1)
+            else:
+                button_layout.addWidget(button)
 
-        section_layout.addLayout(grid)
-        parent_layout.addWidget(section)
-        self._remark_sections[block_type].append(section)
+        section_layout.addLayout(button_layout)
+        if vertical_buttons:
+            section_layout.addStretch(1)
+        return section
 
     def _add_general_remark_row(self, parent_layout: QVBoxLayout) -> None:
         section = QWidget()
         section.setObjectName("PanelSurface")
-        section_layout = QVBoxLayout(section)
+        section_layout = QGridLayout(section)
         section_layout.setContentsMargins(0, 0, 0, 0)
-        section_layout.setSpacing(6)
-
-        label = QLabel(GENERAL_WORK_REMARK.upper())
-        label.setObjectName("GroupLabel")
-        section_layout.addWidget(label)
-
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(8)
+        section_layout.setHorizontalSpacing(12)
+        section_layout.setVerticalSpacing(6)
+        for column in range(3):
+            section_layout.setColumnStretch(column, 1)
+        self.general_remark_layout = section_layout
 
         button = QPushButton(self._remark_button_text(GENERAL_WORK_REMARK))
         button.setObjectName("RemarkButton")
         button.setCheckable(True)
+        button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         button.clicked.connect(
             lambda checked=False: self._select_remark(GENERAL_WORK_REMARK)
         )
         self._remark_buttons[GENERAL_WORK_REMARK] = button
-        row.addWidget(button)
+        self.general_remark_button = button
+        section_layout.addWidget(button, 0, 0, 1, 3)
 
         self.custom_remark_edit = QLineEdit()
         self.custom_remark_edit.setObjectName("CustomRemarkEdit")
         self.custom_remark_edit.setPlaceholderText("Bemerkung")
         self.custom_remark_edit.setText(self.block.custom_remark)
-        row.addWidget(self.custom_remark_edit, 1)
-
-        section_layout.addLayout(row)
+        section_layout.addWidget(self.custom_remark_edit, 1, 0, 1, 3)
         parent_layout.addWidget(section)
         self.custom_remark_row = section
         self._remark_sections[BLOCK_TYPE_WORK].append(section)
-
-    def _build_extra_actions(self) -> QHBoxLayout:
-        layout = QHBoxLayout()
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
-
-        split_button = QPushButton("Block teilen")
-        split_button.setObjectName("SecondaryActionButton")
-        split_button.clicked.connect(self._split)
-        split_button.setFixedWidth(84)
-        layout.addWidget(split_button)
-
-        delete_button = QPushButton("Löschen")
-        delete_button.setObjectName("DangerActionButton")
-        delete_button.clicked.connect(self._delete)
-        delete_button.setFixedWidth(74)
-        layout.addWidget(delete_button)
-
-        layout.addStretch()
-        return layout
 
     def _build_footer(self) -> QHBoxLayout:
         layout = QHBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        cancel_button = QPushButton("Abbrechen")
-        cancel_button.setObjectName("FooterGhostButton")
-        cancel_button.clicked.connect(self.reject)
-        cancel_button.setFixedWidth(82)
+        if not self.is_new:
+            self.split_button = QPushButton("Block teilen")
+            self.split_button.setObjectName("SecondaryActionButton")
+            self.split_button.clicked.connect(self._split)
+            self.split_button.setFixedWidth(84)
+            layout.addWidget(self.split_button)
 
-        save_button = QPushButton("Speichern")
-        save_button.setObjectName("FooterPrimaryButton")
-        save_button.setDefault(True)
-        save_button.clicked.connect(self._save)
-        save_button.setFixedWidth(122)
+            self.delete_button = QPushButton("Löschen")
+            self.delete_button.setObjectName("DangerActionButton")
+            self.delete_button.clicked.connect(self._delete)
+            self.delete_button.setFixedWidth(74)
+            layout.addWidget(self.delete_button)
 
-        layout.addWidget(cancel_button)
-        layout.addStretch()
-        layout.addWidget(save_button)
+        self.cancel_button = QPushButton("Abbrechen")
+        self.cancel_button.setObjectName("FooterGhostButton")
+        self.cancel_button.clicked.connect(self.reject)
+        self.cancel_button.setFixedWidth(82)
+
+        self.save_button = QPushButton("Speichern")
+        self.save_button.setObjectName("FooterPrimaryButton")
+        self.save_button.setDefault(True)
+        self.save_button.clicked.connect(self._save)
+        self.save_button.setFixedWidth(122)
+
+        if self.is_new:
+            layout.addWidget(self.cancel_button)
+            layout.addStretch()
+        else:
+            layout.addStretch()
+            layout.addWidget(self.cancel_button)
+        layout.addWidget(self.save_button)
         return layout
 
     def _apply_template_selection(self, index: int) -> None:
@@ -570,11 +752,20 @@ class BlockEditorDialog(QDialog):
 
     def _update_ui_for_type(self) -> None:
         block_type = self.block_type_combo.currentData()
+        if self._active_block_type and self._selected_remark:
+            self._selected_remark_by_type[self._active_block_type] = (
+                self._selected_remark
+            )
         self._update_block_type_button_state()
 
         is_work_type = block_type == BLOCK_TYPE_WORK
-        self.project_section_label.setVisible(is_work_type)
+        is_break_type = block_type == BLOCK_TYPE_BREAK
+        is_compensation_type = block_type == BLOCK_TYPE_COMPENSATION
+        show_project_area = is_work_type or is_break_type or is_compensation_type
+        self.project_area.setVisible(show_project_area)
+        self.project_section_label.setVisible(show_project_area)
         self.project_section_widget.setVisible(is_work_type)
+        self.no_project_field.setVisible(is_break_type or is_compensation_type)
         self.project_combo.setEnabled(is_work_type)
         self.favorite_caption_label.setVisible(
             is_work_type and bool(self._favorite_project_buttons)
@@ -585,8 +776,13 @@ class BlockEditorDialog(QDialog):
         for button in self._favorite_project_buttons.values():
             button.setEnabled(is_work_type)
 
-        if not is_work_type:
-            self._set_project_combo_text("")
+        if is_break_type:
+            remark_section_title = "Pausengrund"
+        elif is_compensation_type:
+            remark_section_title = "Kompensation"
+        else:
+            remark_section_title = "Bemerkungen"
+        self.remark_section_label.setText(remark_section_title)
 
         for item_type, sections in self._remark_sections.items():
             for section in sections:
@@ -597,15 +793,23 @@ class BlockEditorDialog(QDialog):
             if remark not in allowed_remarks:
                 button.setChecked(False)
 
-        if self._selected_remark not in allowed_remarks:
+        remembered_remark = self._selected_remark_by_type.get(block_type, "")
+        if remembered_remark in allowed_remarks:
+            self._selected_remark = remembered_remark
+        elif self._selected_remark not in allowed_remarks:
             self._selected_remark = self._default_remark_for_type(block_type)
         if self._selected_remark:
             self._select_remark(self._selected_remark)
+            self._selected_remark_by_type[block_type] = self._selected_remark
+        self._active_block_type = block_type
 
         self._update_custom_remark_visibility()
         self._update_project_button_state(self.project_combo.currentText())
-        self.layout().activate()
-        self.adjustSize()
+        self.content_widget.updateGeometry()
+        self.content_scroll.widget().updateGeometry()
+        self._resize_to_content_height()
+        if self.isVisible():
+            QTimer.singleShot(0, self._resize_to_content_height)
 
     def _select_remark(self, remark: str) -> None:
         if remark not in self._remark_buttons:
@@ -614,6 +818,9 @@ class BlockEditorDialog(QDialog):
         for candidate, button in self._remark_buttons.items():
             button.setChecked(candidate == remark)
         self._update_custom_remark_visibility()
+        self.content_widget.updateGeometry()
+        if self.isVisible():
+            QTimer.singleShot(0, self._resize_to_content_height)
         if remark == GENERAL_WORK_REMARK and self.custom_remark_edit is not None:
             self.custom_remark_edit.setFocus(Qt.OtherFocusReason)
 
@@ -727,6 +934,22 @@ class BlockEditorDialog(QDialog):
         is_work_type = self.block_type_combo.currentData() == BLOCK_TYPE_WORK
         is_general = is_work_type and self._selected_remark == GENERAL_WORK_REMARK
         self.custom_remark_row.setVisible(is_work_type)
+        self.general_remark_layout.removeWidget(self.general_remark_button)
+        self.general_remark_layout.removeWidget(self.custom_remark_edit)
+        if is_general:
+            self.general_remark_layout.addWidget(
+                self.general_remark_button, 0, 0
+            )
+            self.general_remark_layout.addWidget(
+                self.custom_remark_edit, 0, 1, 1, 2
+            )
+        else:
+            self.general_remark_layout.addWidget(
+                self.general_remark_button, 0, 0, 1, 3
+            )
+            self.general_remark_layout.addWidget(
+                self.custom_remark_edit, 1, 0, 1, 3
+            )
         self.custom_remark_edit.setVisible(is_general)
         self.custom_remark_edit.setEnabled(is_general)
 
@@ -788,6 +1011,10 @@ class BlockEditorDialog(QDialog):
             if index >= 0:
                 self.project_combo.setCurrentIndex(index)
         self.project_combo.setEditText(display_text)
+        self.project_combo.setToolTip(display_text)
+        line_edit = self.project_combo.lineEdit()
+        if line_edit is not None:
+            line_edit.setCursorPosition(0)
         del blocker
 
     @staticmethod
@@ -867,6 +1094,13 @@ class BlockEditorDialog(QDialog):
             border-radius: 22px;
         }
         QWidget#PanelSurface {
+            background: #F4F6FB;
+        }
+        QWidget#DialogFooter {
+            background: #F4F6FB;
+        }
+        QScrollArea#DialogScroll {
+            border: none;
             background: #F4F6FB;
         }
         QLabel#DialogTitle {
@@ -968,6 +1202,16 @@ class BlockEditorDialog(QDialog):
             selection-background-color: #DBEAFE;
             selection-color: #0F172A;
         }
+        QLineEdit#UnavailableProjectField {
+            min-height: 32px;
+            max-height: 32px;
+            border: 1px solid #E2E8F0;
+            border-radius: 10px;
+            padding: 0px 12px;
+            background: #F1F5F9;
+            color: #94A3B8;
+            font-weight: 500;
+        }
         QComboBox#TimeEdit {
             border: 1px solid #C9D4E5;
             border-radius: 10px;
@@ -995,16 +1239,26 @@ class BlockEditorDialog(QDialog):
             selection-background-color: #DBEAFE;
             selection-color: #0F172A;
         }
-        QPushButton#ChipButton,
-        QPushButton#RemarkButton {
+        QPushButton#ChipButton {
             border: 1px solid #CBD5E1;
             border-radius: 16px;
             min-height: 32px;
             max-height: 32px;
-            padding: 0px 12px;
+            padding: 0px 14px;
             background: #FFFFFF;
             color: #0F172A;
             font-weight: 500;
+        }
+        QPushButton#RemarkButton {
+            border: 1px solid #CBD5E1;
+            border-radius: 8px;
+            min-height: 32px;
+            max-height: 32px;
+            padding: 0px 10px;
+            background: #FFFFFF;
+            color: #0F172A;
+            font-weight: 500;
+            text-align: left;
         }
         QPushButton#ChipButton:hover,
         QPushButton#RemarkButton:hover {
@@ -1015,6 +1269,28 @@ class BlockEditorDialog(QDialog):
         QPushButton#RemarkButton:checked {
             background: #DBEAFE;
             border-color: #60A5FA;
+            color: #1D4ED8;
+            font-weight: 700;
+        }
+        QPushButton#LargeRemarkButton {
+            min-height: 68px;
+            max-height: 68px;
+            border: 1px solid #CBD5E1;
+            border-radius: 12px;
+            padding: 0px 18px;
+            background: #FFFFFF;
+            color: #334155;
+            font-size: 14px;
+            font-weight: 600;
+        }
+        QPushButton#LargeRemarkButton:hover {
+            border-color: #94A3B8;
+            background: #F8FAFC;
+            color: #0F172A;
+        }
+        QPushButton#LargeRemarkButton:checked {
+            background: #EEF2FF;
+            border-color: #93C5FD;
             color: #1D4ED8;
             font-weight: 700;
         }

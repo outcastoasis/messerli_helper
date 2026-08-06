@@ -42,7 +42,8 @@ class ProjectTemplatesWidget(QWidget):
         layout.addWidget(header)
 
         self.list_widget = QListWidget()
-        self.list_widget.setMinimumHeight(180)
+        self.list_widget.setMinimumHeight(120)
+        self.list_widget.setMaximumHeight(180)
         self.list_widget.setSpacing(4)
         self.list_widget.currentItemChanged.connect(self._on_selection_changed)
         layout.addWidget(self.list_widget, stretch=1)
