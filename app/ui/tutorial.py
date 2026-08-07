@@ -534,10 +534,11 @@ class TutorialController(QObject):
             TutorialStep(
                 title="Mittagspesen automatisch eintragen",
                 description=(
-                    "Die Option ist aktiv, sobald am Tag ein Mittag-Block und eine "
-                    "Fahrt erfasst sind. Beim Ausfüllen wird der Speseneintrag dann "
-                    "direkt mitgeschrieben; du kannst die Auswahl bei Bedarf manuell "
-                    "ändern."
+                    "Ab einer einzelnen Fahrt von 45 Minuten und mit einem Mittag-Block "
+                    "ist die Option automatisch aktiv. Bei 30 bis 44 Minuten erinnert "
+                    "dich ein Hinweis daran, die Distanz zu prüfen und den Haken bei "
+                    "Bedarf manuell zu setzen. Beim Ausfüllen wird der Speseneintrag "
+                    "direkt mitgeschrieben."
                 ),
                 host_resolver=lambda: self.window,
                 target_resolver=self._lunch_expenses_target,

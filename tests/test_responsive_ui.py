@@ -1,4 +1,4 @@
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QDate, QPoint, Qt
 from PySide6.QtWidgets import QApplication
 
 from app.constants import (
@@ -33,6 +33,20 @@ def test_fill_target_instructions_describe_automatic_and_manual_start() -> None:
     assert "Manuell starten" in instructions
     assert "ESC bricht den Vorgang ab" in instructions
     assert len(instructions) < 250
+
+
+def test_today_button_is_disabled_only_for_current_date(tmp_path) -> None:
+    QApplication.instance() or QApplication([])
+    window = MainWindow(DayService(JsonStorage(tmp_path)))
+
+    assert not window.today_button.isEnabled()
+
+    window.date_edit.setDate(QDate.currentDate().addDays(-1))
+    assert window.today_button.isEnabled()
+
+    window.date_edit.setDate(QDate.currentDate())
+    assert not window.today_button.isEnabled()
+    window.close()
 
 
 def test_main_window_switches_splitter_orientation_for_narrow_windows(tmp_path) -> None:

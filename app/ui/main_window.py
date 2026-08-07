@@ -73,6 +73,8 @@ class MainWindow(QMainWindow):
     COMPACT_LAYOUT_BREAKPOINT = 720
     SIDEBAR_MINIMUM_WIDTH = 350
     SIDEBAR_PREFERRED_WIDTH = 400
+    LUNCH_EXPENSE_PROMPT_MIN_DRIVE_MINUTES = 30
+    LUNCH_EXPENSE_AUTO_MIN_DRIVE_MINUTES = 45
 
     def __init__(
         self,
@@ -110,6 +112,7 @@ class MainWindow(QMainWindow):
         self.pending_steps = []
         self._lunch_expenses_manual_override = False
         self._updating_lunch_expenses_checkbox = False
+        self._lunch_expenses_distance_notice_shown = False
         self.tutorial_controller: TutorialController | None = None
         self._tutorial_start_scheduled = False
         self._copied_day_blocks: list[TimeBlock] = []
@@ -173,6 +176,7 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._update_today_button_state(self.date_edit.date())
         self._position_day_action_status()
         self._position_lunch_expenses_notice()
         should_show_full_tutorial = (
@@ -255,9 +259,9 @@ class MainWindow(QMainWindow):
         next_day_button.setCursor(Qt.PointingHandCursor)
         next_day_button.clicked.connect(lambda: self._shift_current_day(1))
 
-        today_button = QPushButton("Heute")
-        today_button.setCursor(Qt.PointingHandCursor)
-        today_button.clicked.connect(
+        self.today_button = QPushButton("Heute")
+        self.today_button.setCursor(Qt.PointingHandCursor)
+        self.today_button.clicked.connect(
             lambda: self.date_edit.setDate(QDate.currentDate())
         )
         self.copy_day_action = QAction("Diesen Tag kopieren", self)
@@ -294,7 +298,7 @@ class MainWindow(QMainWindow):
         date_actions_layout.setSpacing(8)
         date_actions_layout.addWidget(QLabel("Datum"))
         date_actions_layout.addWidget(date_nav_widget)
-        date_actions_layout.addWidget(today_button)
+        date_actions_layout.addWidget(self.today_button)
         date_actions_layout.addWidget(self.copy_paste_button)
 
         main_layout.addLayout(self.toolbar_layout)
@@ -524,6 +528,15 @@ class MainWindow(QMainWindow):
                 padding: 8px 10px;
                 font-size: 12px;
                 font-weight: 600;
+            }
+            QLabel#LunchExpensesNotice[prominent="true"] {
+                color: #78350F;
+                background: #FEF3C7;
+                border: 2px solid #D97706;
+                border-radius: 10px;
+                padding: 11px 13px;
+                font-size: 13px;
+                font-weight: 700;
             }
             QLabel#StatusLabel {
                 color: #334155;
@@ -907,6 +920,7 @@ class MainWindow(QMainWindow):
         self.tutorial_controller.start(mode="new_features")
 
     def _on_date_changed(self, qdate: QDate) -> None:
+        self._update_today_button_state(qdate)
         self._update_calendar_formats(self.calendar_widget, qdate)
         new_date = qdate.toPython().isoformat()
         if new_date == self.current_date:
@@ -917,6 +931,7 @@ class MainWindow(QMainWindow):
     def _load_day(self, day: str) -> None:
         self.current_date = day
         self._lunch_expenses_manual_override = False
+        self._lunch_expenses_distance_notice_shown = False
         self.blocks = self.service.load_day(day)
         self.timeline.set_blocks(self.blocks)
         self._refresh_lists()
@@ -926,8 +941,12 @@ class MainWindow(QMainWindow):
             self.date_edit.setDate(qdate)
             self.date_edit.blockSignals(False)
         self._update_calendar_formats(self.calendar_widget, qdate)
+        self._update_today_button_state(qdate)
         self._set_status("bereit")
         logger.info("Loaded day %s with %s blocks", day, len(self.blocks))
+
+    def _update_today_button_state(self, selected_date: QDate) -> None:
+        self.today_button.setEnabled(selected_date != QDate.currentDate())
 
     def _persist_current_day(self) -> None:
         self.service.save_day(self.current_date, self.blocks)
@@ -1004,27 +1023,52 @@ class MainWindow(QMainWindow):
             )
         finally:
             self._updating_lunch_expenses_checkbox = False
+        self._maybe_show_lunch_expenses_distance_notice()
 
     def _should_include_lunch_expenses(self) -> bool:
-        return self._has_eligible_drive() and self._has_lunch_break()
+        return (
+            self._longest_drive_duration_minutes()
+            >= self.LUNCH_EXPENSE_AUTO_MIN_DRIVE_MINUTES
+            and self._has_lunch_break()
+        )
 
-    def _has_eligible_drive(self) -> bool:
-        has_eligible_drive = False
+    def _longest_drive_duration_minutes(self) -> int:
+        longest_duration = 0
         for block in self.blocks:
             if block.block_type != BLOCK_TYPE_WORK or block.remark != "Fahrt":
                 continue
             try:
-                if block.duration_minutes >= 15:
-                    has_eligible_drive = True
-                    break
+                longest_duration = max(longest_duration, block.duration_minutes)
             except ValueError:
                 continue
-        return has_eligible_drive
+        return longest_duration
 
     def _has_lunch_break(self) -> bool:
         return any(
             block.block_type == BLOCK_TYPE_BREAK and block.remark == "Mittag"
             for block in self.blocks
+        )
+
+    def _maybe_show_lunch_expenses_distance_notice(self) -> None:
+        if self._lunch_expenses_distance_notice_shown or not self._has_lunch_break():
+            return
+        longest_drive = self._longest_drive_duration_minutes()
+        if not (
+            self.LUNCH_EXPENSE_PROMPT_MIN_DRIVE_MINUTES
+            <= longest_drive
+            < self.LUNCH_EXPENSE_AUTO_MIN_DRIVE_MINUTES
+        ):
+            return
+
+        self._lunch_expenses_distance_notice_shown = True
+        self._set_lunch_expenses_notice(
+            (
+                f"⚠ Eine einzelne Fahrt dauert {longest_drive} Minuten. Bitte prüfe, "
+                "ob die zurückgelegte Distanz für Mittagsspesen ausreicht, und aktiviere "
+                "den Haken gegebenenfalls manuell."
+            ),
+            prominent=True,
+            duration_ms=8000,
         )
 
     def _show_lunch_expenses_warning(self) -> None:
@@ -1035,8 +1079,14 @@ class MainWindow(QMainWindow):
                     "Mittagspesen ist aktiviert, aber es wurde kein Mittag-Block "
                     "gefunden."
                 )
-            elif not self._has_eligible_drive():
-                message = "Mittagspesen ist aktiviert aber keine Fahrt wurde eingetragen!"
+            elif (
+                self._longest_drive_duration_minutes()
+                < self.LUNCH_EXPENSE_PROMPT_MIN_DRIVE_MINUTES
+            ):
+                message = (
+                    "Mittagspesen ist aktiviert, aber keine einzelne Fahrt dauert "
+                    "mindestens 30 Minuten!"
+                )
         if message:
             self._set_lunch_expenses_notice(message)
 
@@ -1725,14 +1775,23 @@ class MainWindow(QMainWindow):
         else:
             self.day_action_status_timer.stop()
 
-    def _set_lunch_expenses_notice(self, message: str) -> None:
+    def _set_lunch_expenses_notice(
+        self, message: str, *, prominent: bool = False, duration_ms: int = 3500
+    ) -> None:
+        self.lunch_expenses_notice_label.setProperty("prominent", prominent)
+        self.lunch_expenses_notice_label.style().unpolish(
+            self.lunch_expenses_notice_label
+        )
+        self.lunch_expenses_notice_label.style().polish(
+            self.lunch_expenses_notice_label
+        )
         self.lunch_expenses_notice_label.setText(message)
         self.lunch_expenses_notice_label.adjustSize()
         self.lunch_expenses_notice_label.setVisible(bool(message))
         if message:
             self._position_lunch_expenses_notice()
             self.lunch_expenses_notice_label.raise_()
-            self.lunch_expenses_notice_timer.start(3500)
+            self.lunch_expenses_notice_timer.start(duration_ms)
         else:
             self.lunch_expenses_notice_timer.stop()
 
