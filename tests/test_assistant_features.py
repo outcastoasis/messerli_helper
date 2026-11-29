@@ -231,3 +231,19 @@ def test_settings_pages_and_view_options_hide_tiles(tmp_path) -> None:
     assert window.calendar_button.isHidden()
     assert window.pc_activity_label.isHidden()
     window.close()
+
+
+# ------------------------------------------------------- Änderungsverlauf
+def test_changelog_top_entry_matches_app_version() -> None:
+    from app import __version__
+    from app.changelog import CHANGELOG, changelog_html
+
+    assert CHANGELOG[0].version == __version__ == "1.3.0"
+    assert "Version 1.3.0" in changelog_html()
+
+
+def test_about_page_shows_changelog(tmp_path) -> None:
+    QApplication.instance() or QApplication([])
+    dialog = SettingsDialog(AppPreferences(), None, tmp_path)
+    assert "In Webapp überschreiben" in dialog.changelog_view.toPlainText()
+    assert "Version 1.0.6" in dialog.changelog_view.toPlainText()

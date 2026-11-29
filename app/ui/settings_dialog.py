@@ -16,11 +16,13 @@ from PySide6.QtWidgets import (
     QListWidget,
     QPushButton,
     QStackedWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
 from app import __version__
+from app.changelog import changelog_html
 from app.metadata import APP_GITHUB_REPOSITORY_SLUG, APP_NAME, APP_PUBLISHER
 from app.models.preferences import AppPreferences
 from app.services.credential_service import CredentialService
@@ -163,9 +165,29 @@ class SettingsDialog(QDialog):
             ),
         )
         form.addRow("Symbole", QLabel("Lucide (ISC-Lizenz)"))
-        return self._wrap(
-            APP_NAME, "Hilfe für die Erfassung im Messerli Zeiterfassungs-System.", content
+
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(10)
+        page_layout.addWidget(_title(APP_NAME))
+        page_layout.addWidget(
+            _hint("Hilfe für die Erfassung im Messerli Zeiterfassungs-System.")
         )
+        page_layout.addWidget(content)
+        changelog_title = QLabel("Änderungsverlauf")
+        changelog_title.setStyleSheet("font-weight: 700; margin-top: 6px;")
+        page_layout.addWidget(changelog_title)
+        self.changelog_view = QTextBrowser()
+        self.changelog_view.setObjectName("ChangelogView")
+        self.changelog_view.setOpenExternalLinks(False)
+        self.changelog_view.setHtml(changelog_html())
+        self.changelog_view.setStyleSheet(
+            "QTextBrowser#ChangelogView { background: #FFFFFF; border: 1px solid #CBD5E1;"
+            " border-radius: 8px; padding: 6px; }"
+        )
+        page_layout.addWidget(self.changelog_view, stretch=1)
+        return page
 
     def _open_data_dir(self) -> None:
         try:
