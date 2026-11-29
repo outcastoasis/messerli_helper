@@ -516,6 +516,21 @@ class TutorialController(QObject):
     def _build_steps(self) -> list[TutorialStep]:
         new_feature_steps = [
             TutorialStep(
+                title="Neue RTS-Kostenarten und getrennte Bemerkung",
+                description=(
+                    "Die Kostenarten 30.05 Detailplanung, 30.06 Programmierung und "
+                    "30.07 IBN sind nun direkt auswählbar. Kostenart und frei editierbare "
+                    "ZERF-Bemerkung werden getrennt gespeichert."
+                ),
+                host_resolver=lambda: self._demo_dialog,
+                target_resolver=lambda: (
+                    self._demo_dialog.remark_section_widget
+                    if self._demo_dialog is not None
+                    else None
+                ),
+                on_enter=lambda controller: controller._ensure_demo_dialog(),
+            ),
+            TutorialStep(
                 title="Freie Bemerkung mit 10: Allgemein",
                 description=(
                     f"Im Zeitblock-Pop-up gibt es jetzt {GENERAL_WORK_REMARK}. "
@@ -594,12 +609,12 @@ class TutorialController(QObject):
                 on_enter=lambda controller: controller._ensure_demo_dialog(),
             ),
             TutorialStep(
-                title="Bemerkung passend setzen",
+                title="Kostenart und Bemerkung passend setzen",
                 description=(
-                    "Direkt darunter wählst du die Bemerkung aus. So ist jeder "
-                    "Zeitblock sauber kategorisiert, zum Beispiel Admin, Meeting "
-                    "oder Sys. Installation. Für freie Texte nutzt du "
-                    f"{GENERAL_WORK_REMARK}; dabei wird Kostenart 10 geschrieben."
+                    "Direkt darunter wählst du die Kostenart aus und erfasst die "
+                    "Bemerkung separat. Zur Auswahl gehören auch Ing. Detailplanung, "
+                    "Ing. Programmierung und Ing. IBN. Für allgemeine Kostenart 10 "
+                    f"nutzt du {GENERAL_WORK_REMARK}."
                 ),
                 host_resolver=lambda: self._demo_dialog,
                 target_resolver=lambda: (

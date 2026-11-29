@@ -1,5 +1,6 @@
 from PySide6.QtCore import QDate, QPoint, Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from app.constants import (
     BLOCK_TYPE_BREAK,
@@ -16,6 +17,10 @@ from app.ui.block_editor import BlockEditorDialog
 from app.ui.main_window import MainWindow
 from app.ui.responsive import target_window_height
 from app.ui.timeline_widget import DayTimelineWidget
+from app.integrations.messerli_web.models import RemoteCostType
+from app.integrations.messerli_web.models import RemoteDayContext, RemoteTimeEntry
+from app.models.sync import DayInspectionResult, SyncPlan
+from app.ui.sync_preview_dialog import DeleteConfirmationDialog, SyncPreviewDialog
 
 
 def test_block_editor_height_adapts_to_available_display() -> None:
@@ -23,6 +28,211 @@ def test_block_editor_height_adapts_to_available_display() -> None:
     assert target_window_height(740, 360, 720) == 684
     assert target_window_height(500, 360, 720) == 500
     assert target_window_height(740, 360, 480) == 448
+
+
+def test_block_editor_accepts_dynamic_server_cost_type() -> None:
+    QApplication.instance() or QApplication([])
+    dynamic = RemoteCostType(
+        "server-only-key", "83", "83 : Interne Sonderleistung", True
+    )
+    dialog = BlockEditorDialog(
+        TimeBlock(
+            date="2026-09-07",
+            start_time="08:00",
+            end_time="09:00",
+            project_number="25344",
+        ),
+        [],
+        AppPreferences(),
+        is_new=True,
+        remote_cost_types=[dynamic],
+    )
+    dialog._select_remark(dynamic.name)
+    dialog.comment_edit.setText("Sonderfall")
+    block = dialog._build_block()
+    assert block.cost_type_code == "83"
+    assert block.comment == "Sonderfall"
+
+
+def test_additional_zerf_cost_types_are_collapsed_by_default() -> None:
+    app = QApplication.instance() or QApplication([])
+    dynamic = RemoteCostType(
+        "server-only-key", "83", "83 : Interne Sonderleistung", True
+    )
+    dialog = BlockEditorDialog(
+        TimeBlock(
+            date="2026-09-07",
+            start_time="08:00",
+            end_time="09:00",
+            project_number="25344",
+        ),
+        [],
+        AppPreferences(),
+        is_new=True,
+        remote_cost_types=[dynamic],
+    )
+    dialog.show()
+    app.processEvents()
+
+    assert dialog.dynamic_cost_types_toggle is not None
+    assert dialog.dynamic_cost_types_widget is not None
+    assert not dialog.dynamic_cost_types_toggle.isChecked()
+    assert not dialog.dynamic_cost_types_widget.isVisible()
+
+    dialog.dynamic_cost_types_toggle.click()
+    app.processEvents()
+    assert dialog.dynamic_cost_types_widget.isVisible()
+    dialog.close()
+
+
+def test_read_only_zerf_inspection_displays_remote_rows_without_execute_button() -> None:
+    QApplication.instance() or QApplication([])
+    remote = RemoteTimeEntry(
+        remote_id=31,
+        revision=4,
+        date="2026-09-02",
+        start_time="08:00",
+        end_time="09:00",
+        project_recid=7,
+        project_number="0.31",
+        cost_type_key="server-key",
+        cost_type_code="30.07",
+        comment="IBN",
+        status="STATUS_OFFEN",
+        project_name="RTS - Büro",
+        cost_type_name="30.07 : RTS | Ing. IBN",
+    )
+    plan = SyncPlan("2026-09-02", (), "plan-id")
+    inspection = DayInspectionResult(
+        "2026-09-02", (remote,), RemoteDayContext("2026-09-02"), plan
+    )
+    dialog = SyncPreviewDialog(inspection, allow_execute=False)
+    assert dialog.windowTitle().startswith("ZERF-Tag prüfen")
+    assert dialog.remote_table.rowCount() == 1
+    assert dialog.remote_table.item(0, 3).text() == "0.31: RTS - Büro"
+    assert dialog.remote_table.item(0, 4).text() == "30.07 : RTS | Ing. IBN"
+    assert not dialog.remote_table.item(0, 0).flags() & Qt.ItemIsEnabled
+    assert dialog.execute_button is None
+    assert dialog.delete_button is None
+
+
+def test_delete_selection_starts_empty_and_excludes_protected_entries() -> None:
+    QApplication.instance() or QApplication([])
+    open_entry = RemoteTimeEntry(
+        31,
+        4,
+        "2026-09-02",
+        "08:00",
+        "09:00",
+        7,
+        "0.31",
+        "server-key",
+        "30.07",
+        "IBN",
+        "STATUS_OFFEN",
+        delete_guards_complete=True,
+    )
+    protected_entry = RemoteTimeEntry(
+        32,
+        2,
+        "2026-09-02",
+        "09:00",
+        "10:00",
+        7,
+        "0.31",
+        "server-key",
+        "30.03",
+        "Meeting",
+        "STATUS_OFFEN",
+        True,
+        delete_guards_complete=True,
+    )
+    inspection = DayInspectionResult(
+        "2026-09-02",
+        (open_entry, protected_entry),
+        RemoteDayContext("2026-09-02"),
+        SyncPlan("2026-09-02", (), "plan-id"),
+    )
+    dialog = SyncPreviewDialog(
+        inspection, allow_execute=False, allow_delete=True
+    )
+
+    assert dialog.selected_remote_ids() == set()
+    assert dialog.delete_button is not None
+    assert not dialog.delete_button.isEnabled()
+    assert dialog.remote_table.item(0, 0).flags() & Qt.ItemIsUserCheckable
+    assert not dialog.remote_table.item(1, 0).flags() & Qt.ItemIsEnabled
+
+    dialog.select_all_deletable_button.click()
+    assert dialog.selected_remote_ids() == {31}
+    assert dialog.delete_button.isEnabled()
+    assert dialog.delete_button.text() == "1 ausgewählte Einträge löschen"
+
+
+def test_delete_selection_helper_requires_click_and_excludes_missing_guards() -> None:
+    QApplication.instance() or QApplication([])
+    open_entry = RemoteTimeEntry(
+        31,
+        4,
+        "2026-09-02",
+        "08:00",
+        "09:00",
+        status="offen",
+        delete_guards_complete=True,
+    )
+    protected_entry = RemoteTimeEntry(
+        32,
+        2,
+        "2026-09-02",
+        "09:00",
+        "10:00",
+        status="offen",
+    )
+    inspection = DayInspectionResult(
+        "2026-09-02",
+        (open_entry, protected_entry),
+        RemoteDayContext("2026-09-02"),
+        SyncPlan("2026-09-02", (), "plan-id"),
+    )
+
+    dialog = SyncPreviewDialog(
+        inspection,
+        allow_execute=False,
+        allow_delete=True,
+    )
+
+    assert dialog.selected_remote_ids() == set()
+    assert dialog.delete_button is not None
+    assert not dialog.delete_button.isEnabled()
+    assert not dialog.remote_table.item(1, 0).flags() & Qt.ItemIsEnabled
+    dialog.select_all_deletable_button.click()
+    assert dialog.selected_remote_ids() == {31}
+    assert dialog.delete_button.text() == "1 ausgewählte Einträge löschen"
+
+
+def test_delete_confirmation_lists_complete_selected_entries() -> None:
+    QApplication.instance() or QApplication([])
+    entry = RemoteTimeEntry(
+        remote_id=31,
+        revision=4,
+        date="2026-09-02",
+        start_time="08:00",
+        end_time="09:00",
+        project_number="0.31",
+        cost_type_code="30.07",
+        comment="IBN",
+        status="STATUS_OFFEN",
+        project_name="RTS - Büro",
+        cost_type_name="30.07 : RTS | Ing. IBN",
+    )
+    dialog = DeleteConfirmationDialog("2026-09-02", (entry,))
+
+    assert dialog.table.rowCount() == 1
+    assert dialog.table.item(0, 0).text() == "2026-09-02"
+    assert dialog.table.item(0, 2).text() == "0.31: RTS - Büro"
+    assert dialog.table.item(0, 3).text() == "30.07 : RTS | Ing. IBN"
+    assert dialog.table.item(0, 4).text() == "IBN"
+    assert dialog.table.item(0, 5).text() == "31"
 
 
 def test_fill_target_instructions_describe_automatic_and_manual_start() -> None:
@@ -40,12 +250,78 @@ def test_today_button_is_disabled_only_for_current_date(tmp_path) -> None:
     window = MainWindow(DayService(JsonStorage(tmp_path)))
 
     assert not window.today_button.isEnabled()
+    assert window.load_zerf_button.text() == "ZERF-Tag prüfen"
+    assert (
+        window.delete_zerf_button.text()
+        == "Ausgewählte ZERF-Einträge löschen"
+    )
+    assert not hasattr(window, "delete_all_zerf_button")
+    assert all(
+        button.text() != "Alle ZERF-Einträge des Tages löschen"
+        for button in window.findChildren(QPushButton)
+    )
+    assert window.sync_preview_button.text() == "Lokale Einträge übertragen"
+    assert window.update_button.text() == "Nach Updates suchen"
+    assert "lokalem Installer" in window.update_button.toolTip()
+    assert not window.update_button.isEnabled()
+    assert not window.background_sync_enabled_checkbox.isChecked()
+    assert not window.background_day_checkbox.isChecked()
 
     window.date_edit.setDate(QDate.currentDate().addDays(-1))
     assert window.today_button.isEnabled()
 
     window.date_edit.setDate(QDate.currentDate())
     assert not window.today_button.isEnabled()
+    window.close()
+
+
+def test_background_sync_requires_global_and_explicit_day_activation(tmp_path) -> None:
+    QApplication.instance() or QApplication([])
+    window = MainWindow(DayService(JsonStorage(tmp_path)))
+
+    window.background_day_checkbox.click()
+    assert window.current_date in window.preferences.background_sync_days
+    assert not window.background_sync_now_button.isEnabled()
+
+    window.background_sync_enabled_checkbox.click()
+    assert window.preferences.background_sync_enabled is True
+    assert window.background_sync_timer.isActive()
+    assert window.background_sync_now_button.isEnabled()
+
+    persisted = JsonStorage(tmp_path).load_preferences()
+    assert persisted.background_sync_enabled is True
+    assert window.current_date in persisted.background_sync_days
+
+    window.background_sync_enabled_checkbox.click()
+    assert not window.background_sync_timer.isActive()
+    window.close()
+
+
+def test_main_window_cannot_close_during_zerf_write(tmp_path, monkeypatch) -> None:
+    QApplication.instance() or QApplication([])
+    window = MainWindow(DayService(JsonStorage(tmp_path)))
+
+    class RunningWrite:
+        is_write_operation = True
+
+        @staticmethod
+        def isRunning() -> bool:
+            return True
+
+    messages = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda *args: messages.append(args[-1]),
+    )
+    window.sync_worker = RunningWrite()
+    event = QCloseEvent()
+
+    window.closeEvent(event)
+
+    assert not event.isAccepted()
+    assert "Schreiboperation läuft" in messages[0]
+    window.sync_worker = None
     window.close()
 
 
@@ -393,6 +669,67 @@ def test_pause_form_keeps_project_time_grid_and_uses_large_reason_buttons() -> N
     assert dialog.height() >= 500
     assert dialog.content_scroll.verticalScrollBar().maximum() == 0
     assert dialog.save_button.isVisible()
+    assert app is not None
+    dialog.close()
+
+
+def test_pause_and_compensation_prefill_comment_but_keep_it_editable() -> None:
+    app = QApplication.instance() or QApplication([])
+    dialog = BlockEditorDialog(
+        TimeBlock(
+            date="2026-09-11",
+            start_time="12:00",
+            end_time="13:00",
+            project_number="25344",
+            remark="Ing. Detailplanung",
+        ),
+        [],
+        AppPreferences(),
+        is_new=True,
+    )
+
+    dialog._set_block_type(BLOCK_TYPE_BREAK)
+    assert dialog._remark_buttons["Mittag"].isChecked()
+    assert dialog.comment_edit.text() == "Mittag"
+
+    dialog._remark_buttons["Pause"].click()
+    assert dialog.comment_edit.text() == "Pause"
+
+    dialog.comment_edit.setText("Kurze Kaffeepause")
+    pause = dialog._build_block()
+    assert pause.remark == "Pause"
+    assert pause.comment == "Kurze Kaffeepause"
+
+    dialog._set_block_type(BLOCK_TYPE_COMPENSATION)
+    assert dialog._remark_buttons["Kompensation"].isChecked()
+    assert dialog.comment_edit.text() == "Kompensation"
+
+    dialog.comment_edit.setText("Individuelle Kompensation")
+    compensation = dialog._build_block()
+    assert compensation.remark == "Kompensation"
+    assert compensation.comment == "Individuelle Kompensation"
+    assert app is not None
+    dialog.close()
+
+
+def test_existing_custom_pause_comment_is_preserved_when_editor_opens() -> None:
+    app = QApplication.instance() or QApplication([])
+    dialog = BlockEditorDialog(
+        TimeBlock(
+            date="2026-09-11",
+            start_time="12:00",
+            end_time="13:00",
+            block_type=BLOCK_TYPE_BREAK,
+            remark="Mittag",
+            comment="Mittag mit Kunde",
+        ),
+        [],
+        AppPreferences(),
+        is_new=False,
+    )
+
+    assert dialog._remark_buttons["Mittag"].isChecked()
+    assert dialog.comment_edit.text() == "Mittag mit Kunde"
     assert app is not None
     dialog.close()
 

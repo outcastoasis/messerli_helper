@@ -1,0 +1,453 @@
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import date
+from typing import Any
+from urllib.parse import urlsplit
+
+import requests
+
+from app.constants import (
+    CERTIFICATE_MODE_AUTOMATIC,
+    CERTIFICATE_MODE_PINNED,
+    CERTIFICATE_MODE_STRICT,
+)
+from app.integrations.messerli_web.auth import authenticate, response_is_login_page
+from app.integrations.messerli_web.certificate import (
+    OriginPolicy,
+    build_session,
+    certificate_error,
+    normalize_fingerprint,
+)
+from app.integrations.messerli_web.errors import (
+    AmbiguousWriteError,
+    ApiContractError,
+    AuthenticationError,
+    CertificateError,
+    CostTypeResolutionError,
+    ProjectResolutionError,
+    RemoteBusinessError,
+    SessionExpiredError,
+)
+from app.integrations.messerli_web.mapper import (
+    extract_cost_types,
+    extract_projects,
+    map_day_context,
+    map_day_entries,
+    map_set_time_result,
+    map_time_entry,
+    normalize_project_number,
+)
+from app.integrations.messerli_web.models import (
+    ConnectionStatus,
+    RemoteCostType,
+    RemoteDayContext,
+    RemoteProject,
+    RemoteTimeEntry,
+    SetTimeResult,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _matching_projects(
+    projects: list[RemoteProject] | tuple[RemoteProject, ...], requested: str
+) -> list[RemoteProject]:
+    """Match a full Auftrag number, or a unique numbered sub-Auftrag."""
+    exact = [
+        item
+        for item in projects
+        if normalize_project_number(item.number).casefold() == requested
+    ]
+    if exact:
+        return exact
+    prefix = f"{requested}."
+    return [
+        item
+        for item in projects
+        if normalize_project_number(item.number).casefold().startswith(prefix)
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class MesserliWebConfig:
+    base_url: str
+    certificate_mode: str = CERTIFICATE_MODE_AUTOMATIC
+    certificate_fingerprint: str = ""
+    connect_timeout: float = 8.0
+    read_timeout: float = 20.0
+
+    def __post_init__(self) -> None:
+        policy = OriginPolicy(self.base_url)
+        if self.certificate_mode in {
+            CERTIFICATE_MODE_AUTOMATIC,
+            CERTIFICATE_MODE_PINNED,
+        }:
+            normalize_fingerprint(self.certificate_fingerprint)
+            if policy.origin != ("https", "webapp.rebsamen.net", 443):
+                raise ValueError(
+                    "Automatischer oder gepinnter Zertifikatsmodus ist nur für "
+                    "https://webapp.rebsamen.net:443 zulässig."
+                )
+
+
+class MesserliWebGateway:
+    """Adapter for the confirmed JSON endpoints of the active ZERF web app."""
+
+    def __init__(self, config: MesserliWebConfig) -> None:
+        self.config = config
+        self.origin_policy = OriginPolicy(config.base_url)
+        initial_mode = (
+            CERTIFICATE_MODE_STRICT
+            if config.certificate_mode == CERTIFICATE_MODE_AUTOMATIC
+            else config.certificate_mode
+        )
+        self.session = build_session(initial_mode, config.certificate_fingerprint)
+        self.active_certificate_mode = initial_mode
+        self.anti_forgery_token = ""
+        self.username = ""
+        self._password = ""
+        self._authenticated = False
+        self._day_context_cache: dict[str, RemoteDayContext] = {}
+        self._projects_cache: dict[str, tuple[RemoteProject, ...]] = {}
+        self._resolved_project_cache: dict[tuple[str, str], RemoteProject] = {}
+        self._project_search_cache: dict[
+            tuple[str, str], tuple[RemoteProject, ...]
+        ] = {}
+        self._time_format_cache: dict[str, Any] | None = None
+        self._cost_types_cache: dict[
+            tuple[str, int | None], tuple[RemoteCostType, ...]
+        ] = {}
+
+    @property
+    def timeout(self) -> tuple[float, float]:
+        return (self.config.connect_timeout, self.config.read_timeout)
+
+    def close(self) -> None:
+        self.session.close()
+        self._password = ""
+        self.anti_forgery_token = ""
+
+    def __enter__(self) -> "MesserliWebGateway":
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.close()
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        follow_redirects: bool = False,
+        **kwargs,
+    ) -> requests.Response:
+        url = path if path.lower().startswith("https://") else self.origin_policy.url(path)
+        self.origin_policy.validate_url(url)
+        kwargs.pop("allow_redirects", None)
+        kwargs.setdefault("timeout", self.timeout)
+        response = self._send(method.upper(), url, **kwargs)
+
+        redirects = 0
+        while response.is_redirect:
+            location = response.headers.get("Location", "")
+            if not location:
+                raise ApiContractError("ZERF-Weiterleitung ohne Ziel.")
+            target = self.origin_policy.validate_redirect(response.url, location)
+            if not follow_redirects:
+                break
+            redirects += 1
+            if redirects > 5:
+                raise ApiContractError("Zu viele ZERF-Weiterleitungen.")
+            next_method = method.upper()
+            next_kwargs = dict(kwargs)
+            if response.status_code in {302, 303} and next_method != "HEAD":
+                next_method = "GET"
+                next_kwargs.pop("data", None)
+                next_kwargs.pop("json", None)
+            response = self._send(next_method, target, **next_kwargs)
+        return response
+
+    def _send(self, method: str, url: str, **kwargs) -> requests.Response:
+        try:
+            return self.session.request(
+                method, url, allow_redirects=False, **kwargs
+            )
+        except requests.exceptions.SSLError as exc:
+            if (
+                self.config.certificate_mode == CERTIFICATE_MODE_AUTOMATIC
+                and self.active_certificate_mode == CERTIFICATE_MODE_STRICT
+                and method in {"GET", "HEAD"}
+            ):
+                self.session.close()
+                self.session = build_session(
+                    CERTIFICATE_MODE_PINNED, self.config.certificate_fingerprint
+                )
+                self.active_certificate_mode = CERTIFICATE_MODE_PINNED
+                try:
+                    return self.session.request(
+                        method, url, allow_redirects=False, **kwargs
+                    )
+                except requests.exceptions.SSLError as pinned_exc:
+                    raise certificate_error(pinned_exc) from pinned_exc
+            raise certificate_error(exc) from exc
+
+    def login(self, username: str, password: str) -> ConnectionStatus:
+        try:
+            authenticated_user = authenticate(self, username, password)
+        except CertificateError:
+            raise
+        self.username = authenticated_user
+        self._password = password
+        self._authenticated = True
+        return ConnectionStatus(
+            reachable=True,
+            certificate_mode=self.active_certificate_mode,
+            certificate_verified=True,
+            authenticated=True,
+            username=self.username,
+            message="Verbindung, Zertifikat und Anmeldung erfolgreich.",
+        )
+
+    def test_connection(self, day: str | None = None) -> ConnectionStatus:
+        self._validate_day(day or date.today().isoformat())
+        self.get_day(day or date.today().isoformat())
+        return ConnectionStatus(
+            reachable=True,
+            certificate_mode=self.active_certificate_mode,
+            certificate_verified=True,
+            authenticated=self._authenticated,
+            username=self.username,
+            message="Tagesabruf erfolgreich.",
+        )
+
+    def _json_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        retry_login: bool = True,
+        is_write: bool = False,
+        allow_empty_response: bool = False,
+        **kwargs,
+    ) -> Any:
+        headers = dict(kwargs.pop("headers", {}))
+        if self.anti_forgery_token:
+            headers["__AntiForgeryHeader"] = self.anti_forgery_token
+        try:
+            response = self.request(method, path, headers=headers, **kwargs)
+        except requests.exceptions.RequestException as exc:
+            if is_write:
+                raise AmbiguousWriteError(
+                    "Die ZERF-Schreibantwort blieb unklar; vor einem neuen Versuch "
+                    "muss der Tag erneut gelesen werden."
+                ) from exc
+            raise RemoteBusinessError(f"ZERF ist nicht erreichbar: {exc}") from exc
+
+        if response.status_code in {401, 403} or response_is_login_page(response):
+            if retry_login and not is_write and self.username and self._password:
+                authenticate(self, self.username, self._password)
+                return self._json_request(
+                    method,
+                    path,
+                    retry_login=False,
+                    is_write=is_write,
+                    headers=headers,
+                    **kwargs,
+                )
+            raise SessionExpiredError("Die ZERF-Sitzung ist abgelaufen.")
+        if response.status_code >= 400:
+            raise RemoteBusinessError(f"ZERF meldet HTTP {response.status_code}.")
+        if allow_empty_response and not response.content.strip():
+            return None
+        content_type = response.headers.get("Content-Type", "").lower()
+        if "json" not in content_type:
+            raise ApiContractError("ZERF lieferte HTML oder einen unbekannten Inhalt statt JSON.")
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise ApiContractError("ZERF lieferte ungültiges JSON.") from exc
+
+    @staticmethod
+    def _validate_day(day: str) -> str:
+        try:
+            parsed = date.fromisoformat(day)
+        except ValueError as exc:
+            raise ValueError("Datum muss YYYY-MM-DD entsprechen.") from exc
+        normalized = parsed.isoformat()
+        if normalized != day:
+            raise ValueError("Datum muss ein reiner ISO-Kalendertag sein.")
+        return normalized
+
+    def get_day(self, day: str) -> list[RemoteTimeEntry]:
+        day = self._validate_day(day)
+        payload = self._json_request(
+            "GET", "/Zeit/Zeit/GetDayListSet", params={"Datum": day}
+        )
+        return map_day_entries(payload, day)
+
+    def get_time_entry(self, remote_id: int) -> RemoteTimeEntry:
+        if remote_id <= 0:
+            raise ValueError("Remote-ID muss positiv sein.")
+        payload = self._json_request("GET", f"/Zeit/Zeit/GetZeit/{remote_id}")
+        data = payload.get("Zeit", payload) if isinstance(payload, dict) else payload
+        if not isinstance(data, dict):
+            raise ApiContractError("GetZeit lieferte keinen Zeiteintrag.")
+        return map_time_entry(data)
+
+    def get_day_context(self, day: str) -> RemoteDayContext:
+        day = self._validate_day(day)
+        cached = self._day_context_cache.get(day)
+        if cached is not None:
+            return cached
+        payload = self._json_request(
+            "POST", "/Zeit/Zeit/GetDayEditSet", data={"Datum": day}
+        )
+        if self._time_format_cache is None:
+            time_format_payload = self._json_request(
+                "GET", "/Zeit/Zeit/GetTimeFormat"
+            )
+            if not isinstance(time_format_payload, dict):
+                raise ApiContractError("GetTimeFormat lieferte kein JSON-Objekt.")
+            self._time_format_cache = time_format_payload
+        context = map_day_context(
+            {"DayEditSet": payload, "TimeFormat": self._time_format_cache}, day
+        )
+        self._day_context_cache[day] = context
+        return context
+
+    def get_projects(self, day: str) -> list[RemoteProject]:
+        day = self._validate_day(day)
+        cached = self._projects_cache.get(day)
+        if cached is not None:
+            return list(cached)
+        projects = {item.recid: item for item in self.get_day_context(day).projects}
+        try:
+            payload = self._json_request(
+                "GET",
+                "/Zeit/Auftrag/GetAuftraegeByDatum",
+                params={"datum": day, "kostenartType": 1},
+            )
+        except RemoteBusinessError:
+            # Some ZERF variants expose only SearchAuftrag. Resolution continues
+            # with that read-only endpoint instead of failing the inspection.
+            payload = {}
+        projects.update({item.recid: item for item in extract_projects(payload)})
+        result = tuple(
+            sorted(projects.values(), key=lambda item: (item.number.casefold(), item.recid))
+        )
+        self._projects_cache[day] = result
+        return list(result)
+
+    def resolve_project(self, day: str, project_number: str) -> RemoteProject:
+        day = self._validate_day(day)
+        normalized = normalize_project_number(project_number).casefold()
+        if not normalized:
+            raise ProjectResolutionError("Die Auftragsnummer ist leer.")
+        cached = self._resolved_project_cache.get((day, normalized))
+        if cached is not None:
+            return cached
+        context = self.get_day_context(day)
+        matches = _matching_projects(context.projects, normalized)
+        if not matches:
+            matches = _matching_projects(self.get_projects(day), normalized)
+        if not matches:
+            search_key = (day, normalized)
+            search_results = self._project_search_cache.get(search_key)
+            if search_results is None:
+                payload = self._json_request(
+                    "GET",
+                    "/Zeit/Auftrag/SearchAuftrag",
+                    params={
+                        "searchString": project_number.strip(),
+                        "Datum": day,
+                        "pageIndex": 0,
+                    },
+                )
+                search_results = tuple(extract_projects(payload))
+                self._project_search_cache[search_key] = search_results
+            matches = _matching_projects(search_results, normalized)
+        if len(matches) != 1:
+            qualifier = "nicht gefunden" if not matches else "mehrdeutig"
+            raise ProjectResolutionError(
+                f"Auftrag {project_number!r} ist in ZERF {qualifier}."
+            )
+        self._resolved_project_cache[(day, normalized)] = matches[0]
+        return matches[0]
+
+    def get_cost_types(
+        self, day: str, project_recid: int | None
+    ) -> list[RemoteCostType]:
+        day = self._validate_day(day)
+        cache_key = (day, project_recid)
+        cached = self._cost_types_cache.get(cache_key)
+        if cached is not None:
+            if not cached:
+                raise CostTypeResolutionError("ZERF lieferte keine Kostenarten.")
+            return list(cached)
+        context = self.get_day_context(day)
+        result = list(context.cost_types)
+        if project_recid is not None:
+            payload = self._json_request(
+                "GET",
+                "/Zeit/Auftrag/GetDetailsByAuftrag",
+                params={
+                    "recidAuftrag": project_recid,
+                    "Datum": day,
+                    "kostenartType": 1,
+                },
+            )
+            result = extract_cost_types(payload)
+        if not result:
+            self._cost_types_cache[cache_key] = ()
+            raise CostTypeResolutionError("ZERF lieferte keine Kostenarten.")
+        deduplicated = {
+            (item.code.casefold(), item.key): item for item in result
+        }
+        cached_result = tuple(
+            sorted(
+                deduplicated.values(),
+                key=lambda item: (item.code.casefold(), item.name.casefold(), item.key),
+            )
+        )
+        self._cost_types_cache[cache_key] = cached_result
+        return list(cached_result)
+
+    def set_time(self, payload: dict[str, Any]) -> SetTimeResult:
+        if not self._authenticated or not self.anti_forgery_token:
+            raise AuthenticationError("Vor SetZeit ist eine bestätigte Anmeldung erforderlich.")
+        response_payload = self._json_request(
+            "POST",
+            "/Zeit/Zeit/SetZeit",
+            data=payload,
+            retry_login=False,
+            is_write=True,
+        )
+        result = map_set_time_result(response_payload)
+        if result.error_message:
+            raise RemoteBusinessError(result.error_message)
+        logger.info("ZERF SetZeit returned remote_id=%s", result.remote_id)
+        return result
+
+    def delete_time(self, remote_id: int, day: str) -> None:
+        if remote_id <= 0:
+            raise ValueError("Remote-ID muss positiv sein.")
+        day = self._validate_day(day)
+        if not self._authenticated or not self.anti_forgery_token:
+            raise AuthenticationError(
+                "Vor DeleteZeit ist eine bestätigte Anmeldung erforderlich."
+            )
+        payload = self._json_request(
+            "POST",
+            f"/Zeit/Zeit/DeleteZeit/{remote_id}",
+            data={"Datum": day},
+            retry_login=False,
+            is_write=True,
+            allow_empty_response=True,
+        )
+        if isinstance(payload, dict):
+            error = str(payload.get("ErrorMessage") or "").strip()
+            if error:
+                raise RemoteBusinessError(error)
+        logger.info("ZERF DeleteZeit returned remote_id=%s date=%s", remote_id, day)

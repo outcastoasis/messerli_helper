@@ -486,7 +486,7 @@ class DayTimelineWidget(QWidget):
 
     @staticmethod
     def _remark_label_for_block(block: TimeBlock) -> str:
-        return block.custom_remark.strip() or block.remark
+        return block.effective_comment or block.remark
 
     def _draw_elided_block_lines(
         self,

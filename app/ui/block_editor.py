@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -27,14 +28,19 @@ from app.constants import (
     BLOCK_TYPE_BREAK,
     BLOCK_TYPE_COMPENSATION,
     BLOCK_TYPE_WORK,
+    BREAK_COST_TYPE_CODE,
     BREAK_REMARKS,
     COMPENSATION_REMARK,
     COMPENSATION_REMARKS,
+    COMPENSATION_COST_TYPE_CODE,
     GENERAL_WORK_REMARK,
     MAX_FAVORITE_PROJECTS,
     SLOT_MINUTES,
     WORK_REMARKS,
+    WORK_COST_TYPES,
+    WORK_COST_TYPE_LABELS,
 )
+from app.integrations.messerli_web.models import RemoteCostType
 from app.models.preferences import AppPreferences
 from app.models.project_template import ProjectTemplate
 from app.models.time_block import TimeBlock
@@ -160,6 +166,7 @@ class BlockEditorDialog(QDialog):
         preferences: AppPreferences,
         is_new: bool,
         parent=None,
+        remote_cost_types: list[RemoteCostType] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(
@@ -169,6 +176,8 @@ class BlockEditorDialog(QDialog):
         self.templates = templates
         self.preferences = preferences
         self.is_new = is_new
+        self.remote_cost_types = list(remote_cost_types or [])
+        self._dynamic_cost_types_by_label: dict[str, str] = {}
         self.result_action = "save"
         self.result_block: TimeBlock | None = None
         self._remark_buttons: dict[str, QPushButton] = {}
@@ -183,7 +192,11 @@ class BlockEditorDialog(QDialog):
         self._selected_remark_by_type: dict[str, str] = {}
         self._active_block_type: str | None = None
         self._remark_group_widgets: dict[str, QWidget] = {}
+        self.dynamic_cost_types_toggle: QToolButton | None = None
+        self.dynamic_cost_types_widget: QWidget | None = None
         self.custom_remark_edit: QLineEdit | None = None
+        self.comment_edit: QLineEdit | None = None
+        self.comment_row: QWidget | None = None
         self.custom_remark_row: QWidget | None = None
         self.remark_section_widget: QWidget | None = None
 
@@ -559,8 +572,8 @@ class BlockEditorDialog(QDialog):
         self.work_remark_groups_layout.setSpacing(12)
         for title, remarks in (
             ("Projektleiter", WORK_REMARKS[:3]),
-            ("Sys", WORK_REMARKS[3:7]),
-            ("Event", WORK_REMARKS[7:10]),
+            ("Sys", WORK_REMARKS[3:10]),
+            ("Event", WORK_REMARKS[10:13]),
         ):
             section = self._create_remark_group(
                 title,
@@ -575,6 +588,52 @@ class BlockEditorDialog(QDialog):
         )
 
         self._add_general_remark_row(layout)
+        dynamic_cost_types = [
+            item
+            for item in self.remote_cost_types
+            if item.is_available and item.code not in WORK_COST_TYPE_LABELS
+        ]
+        if dynamic_cost_types:
+            dynamic_labels = []
+            for item in dynamic_cost_types:
+                label = item.name or item.code
+                dynamic_labels.append(label)
+                self._dynamic_cost_types_by_label[label] = item.code
+            dynamic_section = QWidget()
+            dynamic_section.setObjectName("PanelSurface")
+            dynamic_layout = QVBoxLayout(dynamic_section)
+            dynamic_layout.setContentsMargins(0, 0, 0, 0)
+            dynamic_layout.setSpacing(6)
+            self.dynamic_cost_types_toggle = QToolButton()
+            self.dynamic_cost_types_toggle.setObjectName("GroupToggle")
+            self.dynamic_cost_types_toggle.setText("WEITERE ZERF-KOSTENARTEN")
+            self.dynamic_cost_types_toggle.setCheckable(True)
+            self.dynamic_cost_types_toggle.setChecked(False)
+            self.dynamic_cost_types_toggle.setArrowType(Qt.RightArrow)
+            self.dynamic_cost_types_toggle.setToolButtonStyle(
+                Qt.ToolButtonTextBesideIcon
+            )
+            self.dynamic_cost_types_toggle.toggled.connect(
+                self._set_dynamic_cost_types_expanded
+            )
+            dynamic_layout.addWidget(self.dynamic_cost_types_toggle)
+            self.dynamic_cost_types_widget = self._create_remark_group(
+                "Weitere ZERF-Kostenarten", dynamic_labels, show_label=False
+            )
+            self.dynamic_cost_types_widget.hide()
+            dynamic_layout.addWidget(self.dynamic_cost_types_widget)
+            layout.addWidget(dynamic_section)
+            self._remark_sections[BLOCK_TYPE_WORK].append(dynamic_section)
+        self.comment_row = QWidget()
+        comment_layout = QVBoxLayout(self.comment_row)
+        comment_layout.setContentsMargins(0, 0, 0, 0)
+        comment_layout.setSpacing(6)
+        comment_layout.addWidget(self._create_field_caption("Bemerkung (Freitext)"))
+        self.comment_edit = QLineEdit(self.block.comment)
+        self.comment_edit.setObjectName("CommentEdit")
+        self.comment_edit.setPlaceholderText("Bemerkung für ZERF")
+        comment_layout.addWidget(self.comment_edit)
+        layout.addWidget(self.comment_row)
         pause_section = self._create_remark_group(
             "Pause",
             BREAK_REMARKS,
@@ -595,6 +654,16 @@ class BlockEditorDialog(QDialog):
         )
 
         return container
+
+    def _set_dynamic_cost_types_expanded(self, expanded: bool) -> None:
+        if self.dynamic_cost_types_widget is None:
+            return
+        self.dynamic_cost_types_widget.setVisible(expanded)
+        if self.dynamic_cost_types_toggle is not None:
+            self.dynamic_cost_types_toggle.setArrowType(
+                Qt.DownArrow if expanded else Qt.RightArrow
+            )
+        QTimer.singleShot(0, self._resize_to_content_height)
 
     def _create_remark_group(
         self,
@@ -652,7 +721,9 @@ class BlockEditorDialog(QDialog):
                 QSizePolicy.Fixed,
             )
             button.clicked.connect(
-                lambda checked=False, value=remark: self._select_remark(value)
+                lambda checked=False, value=remark: self._select_remark(
+                    value, prefill_comment=True
+                )
             )
             self._remark_buttons[remark] = button
             if large_buttons:
@@ -752,6 +823,10 @@ class BlockEditorDialog(QDialog):
 
     def _update_ui_for_type(self) -> None:
         block_type = self.block_type_combo.currentData()
+        type_changed = (
+            self._active_block_type is not None
+            and self._active_block_type != block_type
+        )
         if self._active_block_type and self._selected_remark:
             self._selected_remark_by_type[self._active_block_type] = (
                 self._selected_remark
@@ -799,7 +874,11 @@ class BlockEditorDialog(QDialog):
         elif self._selected_remark not in allowed_remarks:
             self._selected_remark = self._default_remark_for_type(block_type)
         if self._selected_remark:
-            self._select_remark(self._selected_remark)
+            self._select_remark(
+                self._selected_remark,
+                prefill_comment=type_changed
+                and block_type in {BLOCK_TYPE_BREAK, BLOCK_TYPE_COMPENSATION},
+            )
             self._selected_remark_by_type[block_type] = self._selected_remark
         self._active_block_type = block_type
 
@@ -811,13 +890,27 @@ class BlockEditorDialog(QDialog):
         if self.isVisible():
             QTimer.singleShot(0, self._resize_to_content_height)
 
-    def _select_remark(self, remark: str) -> None:
+    def _select_remark(self, remark: str, *, prefill_comment: bool = False) -> None:
         if remark not in self._remark_buttons:
             return
+        previous_remark = self._selected_remark
         self._selected_remark = remark
         for candidate, button in self._remark_buttons.items():
             button.setChecked(candidate == remark)
         self._update_custom_remark_visibility()
+        if self.comment_edit is not None:
+            current_comment = self.comment_edit.text().strip()
+            prefill_for_special_type = (
+                prefill_comment
+                and self.block_type_combo.currentData()
+                in {BLOCK_TYPE_BREAK, BLOCK_TYPE_COMPENSATION}
+            )
+            if (
+                prefill_for_special_type
+                or not current_comment
+                or current_comment == previous_remark
+            ):
+                self.comment_edit.setText(remark)
         self.content_widget.updateGeometry()
         if self.isVisible():
             QTimer.singleShot(0, self._resize_to_content_height)
@@ -911,6 +1004,20 @@ class BlockEditorDialog(QDialog):
                 raise ValueError("Bitte eine allgemeine Bemerkung erfassen.")
         else:
             custom_remark = ""
+        comment = (
+            custom_remark
+            if block_type == BLOCK_TYPE_WORK
+            and self._selected_remark == GENERAL_WORK_REMARK
+            else (self.comment_edit.text().strip() if self.comment_edit is not None else "")
+        )
+        cost_type_code = (
+            BREAK_COST_TYPE_CODE
+            if block_type == BLOCK_TYPE_BREAK
+            else COMPENSATION_COST_TYPE_CODE
+            if block_type == BLOCK_TYPE_COMPENSATION
+            else WORK_COST_TYPES.get(self._selected_remark, "")
+            or self._dynamic_cost_types_by_label.get(self._selected_remark, "")
+        )
 
         block = TimeBlock(
             id=self.block.id,
@@ -919,6 +1026,9 @@ class BlockEditorDialog(QDialog):
             end_time=end_time,
             block_type=block_type,
             project_number=project_number,
+            cost_type_code=cost_type_code,
+            comment=comment,
+            legacy_remark=self._selected_remark,
             remark=self._selected_remark,
             custom_remark=custom_remark,
         )
@@ -933,6 +1043,8 @@ class BlockEditorDialog(QDialog):
             return
         is_work_type = self.block_type_combo.currentData() == BLOCK_TYPE_WORK
         is_general = is_work_type and self._selected_remark == GENERAL_WORK_REMARK
+        if self.comment_row is not None:
+            self.comment_row.setVisible(not is_general)
         self.custom_remark_row.setVisible(is_work_type)
         self.general_remark_layout.removeWidget(self.general_remark_button)
         self.general_remark_layout.removeWidget(self.custom_remark_edit)
@@ -953,10 +1065,9 @@ class BlockEditorDialog(QDialog):
         self.custom_remark_edit.setVisible(is_general)
         self.custom_remark_edit.setEnabled(is_general)
 
-    @staticmethod
-    def _allowed_remarks_for_type(block_type: str) -> list[str]:
+    def _allowed_remarks_for_type(self, block_type: str) -> list[str]:
         if block_type == BLOCK_TYPE_WORK:
-            return WORK_REMARKS
+            return [*WORK_REMARKS, *self._dynamic_cost_types_by_label]
         if block_type == BLOCK_TYPE_BREAK:
             return BREAK_REMARKS
         if block_type == BLOCK_TYPE_COMPENSATION:
@@ -1125,6 +1236,17 @@ class BlockEditorDialog(QDialog):
             font-size: 11px;
             font-weight: 600;
             color: #475569;
+        }
+        QToolButton#GroupToggle {
+            border: none;
+            background: transparent;
+            color: #475569;
+            font-size: 11px;
+            font-weight: 700;
+            padding: 3px 0px;
+        }
+        QToolButton#GroupToggle:hover {
+            color: #1D4ED8;
         }
         QLabel#ArrowLabel {
             font-size: 16px;

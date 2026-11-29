@@ -9,12 +9,29 @@ project_root = Path(SPECPATH).resolve()
 sys.path.insert(0, str(project_root))
 
 from app.metadata import APP_EXECUTABLE_NAME
+import PySide6
+from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks.tcl_tk import tcltk_info
 
 onefile = os.environ.get("PYINSTALLER_ONEFILE", "0") == "1"
 app_name = APP_EXECUTABLE_NAME
 version_file = project_root / "packaging" / "windows" / "version_info.txt"
 icon_file = project_root / "packaging" / "windows" / "app.ico"
 splash_image_file = project_root / "packaging" / "windows" / "app-preview.png"
+pyside_dir = Path(PySide6.__file__).resolve().parent
+qt_runtime_binaries = [
+    (str(pyside_dir / name), ".")
+    for name in (
+        "CONCRT140.dll",
+        "MSVCP140.dll",
+        "MSVCP140_1.dll",
+        "MSVCP140_2.dll",
+        "MSVCP140_CODECVT_IDS.dll",
+        "VCRUNTIME140.dll",
+        "VCRUNTIME140_1.dll",
+    )
+    if (pyside_dir / name).exists()
+]
 
 exe_options = {
     "name": app_name,
@@ -41,7 +58,7 @@ if icon_file.exists():
 a = Analysis(
     [str(project_root / "app" / "main.py")],
     pathex=[str(project_root)],
-    binaries=[],
+    binaries=qt_runtime_binaries,
     datas=[
         (str(project_root / "examples" / "project_templates.json"), "examples"),
         (str(project_root / "packaging" / "windows" / "app.ico"), "packaging/windows"),
@@ -51,7 +68,11 @@ a = Analysis(
             if path.is_file()
         ],
     ],
-    hiddenimports=[],
+    hiddenimports=[
+        "keyring.backends.Windows",
+        "keyring.backends.fail",
+        *collect_submodules("win32ctypes"),
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -59,10 +80,21 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+# The bundled development Python can expose Windows SDK API-set forwarders.
+# Shipping those beside the executable shadows the operating system's own API
+# sets and prevents current Qt DLLs from loading. They are system components,
+# not application dependencies.
+a.binaries = [
+    entry
+    for entry in a.binaries
+    if not Path(entry[0]).name.lower().startswith("api-ms-win-")
+    and Path(entry[0]).name.lower() != "ucrtbase.dll"
+    and not Path(entry[0]).name.lower().startswith("icu")
+]
 pyz = PYZ(a.pure)
 
 splash = None
-if splash_image_file.exists():
+if splash_image_file.exists() and tcltk_info.available:
     splash = Splash(
         str(splash_image_file),
         binaries=a.binaries,

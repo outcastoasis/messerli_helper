@@ -17,6 +17,9 @@ def get_bundle_dir() -> Path:
 
 
 def get_default_data_dir() -> Path:
+    development_override = os.environ.get("MESSERLI_HELPER_DATA_DIR")
+    if development_override:
+        return Path(development_override)
     base = os.environ.get("LOCALAPPDATA")
     if base:
         return Path(base) / APP_DATA_DIR_NAME

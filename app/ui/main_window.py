@@ -36,15 +36,24 @@ from app.automation.sequence import build_steps_for_blocks
 from app.constants import (
     APP_ALWAYS_SHOW_TUTORIAL_ON_START,
     APP_NAME,
+    APP_UPDATE_CHANNEL_LABEL,
+    BACKGROUND_SYNC_INTERVAL_SECONDS,
+    BACKGROUND_SYNC_START_DELAY_SECONDS,
     BLOCK_TYPE_BREAK,
     BLOCK_TYPE_COMPENSATION,
     BLOCK_TYPE_WORK,
     COMPENSATION_REMARK,
     TIMELINE_DEFAULT_VISIBLE_HOUR,
 )
+from app.models.background_sync import BackgroundRunResult
 from app.models.preferences import AppPreferences
 from app.models.project_template import ProjectTemplate
+from app.models.sync import DeleteExecutionResult, DayInspectionResult, SyncPlan
 from app.models.time_block import TimeBlock
+from app.integrations.messerli_web.client import MesserliWebConfig
+from app.integrations.messerli_web.models import RemoteTimeEntry
+from app.services.credential_service import CredentialService
+from app.services.background_sync_service import BackgroundSyncStateService
 from app.services.day_service import DayService
 from app.services.update_service import (
     AppUpdate,
@@ -53,9 +62,17 @@ from app.services.update_service import (
     UpdateError,
 )
 from app.ui.block_editor import BlockEditorDialog
+from app.ui.connection_dialog import ConnectionDialog
 from app.ui.responsive import target_window_height
 from app.ui.template_panel import ProjectTemplatesWidget
 from app.ui.timeline_widget import DayTimelineWidget
+from app.ui.sync_preview_dialog import DeleteConfirmationDialog, SyncPreviewDialog
+from app.ui.sync_workers import (
+    BackgroundSyncWorker,
+    SyncDeleteWorker,
+    SyncExecuteWorker,
+    SyncPlanWorker,
+)
 from app.ui.tutorial import TutorialController
 from app.ui.update_workers import UpdateCheckWorker, UpdateDownloadWorker
 from app.utils.paths import get_bundle_dir
@@ -86,6 +103,7 @@ class MainWindow(QMainWindow):
         self.service = service
         self.updater = updater
         self.blocks: list[TimeBlock] = []
+        self.remote_cost_types = []
         self._had_existing_user_data = self.service.has_existing_user_data()
         self.templates: list[ProjectTemplate] = self.service.load_templates()
         self.preferences: AppPreferences = self.service.load_preferences()
@@ -105,6 +123,16 @@ class MainWindow(QMainWindow):
             lambda: self._set_lunch_expenses_notice("")
         )
         self.worker: AutomationWorker | None = None
+        self.sync_worker: SyncPlanWorker | SyncExecuteWorker | SyncDeleteWorker | None = None
+        self.background_sync_worker: BackgroundSyncWorker | None = None
+        self.credential_service = CredentialService()
+        self.background_sync_state_service = BackgroundSyncStateService(
+            self.service.storage.root_dir
+        )
+        self.background_sync_timer = QTimer(self)
+        self.background_sync_timer.setInterval(BACKGROUND_SYNC_INTERVAL_SECONDS * 1000)
+        self.background_sync_timer.timeout.connect(self._start_background_sync)
+        self._updating_background_controls = False
         self.update_check_worker: UpdateCheckWorker | None = None
         self.update_download_worker: UpdateDownloadWorker | None = None
         self.update_progress_dialog: QProgressDialog | None = None
@@ -124,6 +152,7 @@ class MainWindow(QMainWindow):
         self._fit_initial_size_to_display()
         self._build_ui()
         self._load_day(self.current_date)
+        self._configure_background_timer()
         if self.updater is not None:
             QTimer.singleShot(1500, self._check_for_updates_in_background)
 
@@ -155,6 +184,31 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
+        if (
+            self.sync_worker is not None
+            and self.sync_worker.isRunning()
+            and getattr(self.sync_worker, "is_write_operation", False)
+        ):
+            QMessageBox.information(
+                self,
+                "Messerli Web",
+                "Eine bestätigte ZERF-Schreiboperation läuft noch. Das Fenster "
+                "kann erst nach ihrer sicheren Nachprüfung geschlossen werden.",
+            )
+            event.ignore()
+            return
+        if (
+            self.background_sync_worker is not None
+            and self.background_sync_worker.isRunning()
+        ):
+            QMessageBox.information(
+                self,
+                "Messerli Web",
+                "Der kontrollierte Hintergrundabgleich läuft noch. Das Fenster "
+                "kann erst nach der sicheren Nachprüfung geschlossen werden.",
+            )
+            event.ignore()
+            return
         self._persist_current_day()
         if self.worker is not None and self.worker.isRunning():
             self.worker.request_abort()
@@ -164,6 +218,8 @@ class MainWindow(QMainWindow):
             and self.update_check_worker.isRunning()
         ):
             self.update_check_worker.wait(2000)
+        if self.sync_worker is not None and self.sync_worker.isRunning():
+            self.sync_worker.wait(2000)
         super().closeEvent(event)
 
     def bring_to_front(self) -> None:
@@ -231,6 +287,12 @@ class MainWindow(QMainWindow):
         self.update_button.setCursor(Qt.PointingHandCursor)
         self.update_button.clicked.connect(self._check_for_updates_manually)
         self.update_button.setEnabled(self.updater is not None)
+        if self.updater is None:
+            self.update_button.setText(APP_UPDATE_CHANNEL_LABEL)
+            self.update_button.setToolTip(
+                "Updates erfolgen nur per lokalem Installer; diese Sonderversion "
+                "kontaktiert GitHub Releases nicht."
+            )
         app_actions_layout.addWidget(self.update_button)
         self.tutorial_button = QPushButton("Einführung")
         self.tutorial_button.setCursor(Qt.PointingHandCursor)
@@ -416,6 +478,68 @@ class MainWindow(QMainWindow):
             alignment=Qt.AlignRight,
         )
         sidebar_layout.addWidget(productivity_group)
+
+        web_group = QGroupBox("Messerli Web")
+        web_layout = QVBoxLayout(web_group)
+        web_layout.setContentsMargins(10, 14, 10, 10)
+        self.web_connection_label = QLabel("Nicht verbunden")
+        self.web_connection_label.setWordWrap(True)
+        self.web_settings_button = QPushButton("Verbindung konfigurieren")
+        self.web_settings_button.clicked.connect(self._open_web_settings)
+        web_actions = QVBoxLayout()
+        self.load_zerf_button = QPushButton("ZERF-Tag prüfen")
+        self.load_zerf_button.clicked.connect(
+            lambda: self._start_sync_preview(execute_after=False, delete_after=False)
+        )
+        self.delete_zerf_button = QPushButton(
+            "Ausgewählte ZERF-Einträge löschen"
+        )
+        self.delete_zerf_button.clicked.connect(
+            lambda: self._start_sync_preview(
+                execute_after=False,
+                delete_after=True,
+            )
+        )
+        self.sync_preview_button = QPushButton("Lokale Einträge übertragen")
+        self.sync_preview_button.clicked.connect(
+            lambda: self._start_sync_preview(execute_after=True, delete_after=False)
+        )
+        web_actions.addWidget(self.load_zerf_button)
+        web_actions.addWidget(self.delete_zerf_button)
+        web_actions.addWidget(self.sync_preview_button)
+        self.background_sync_enabled_checkbox = QCheckBox(
+            "Kontrollierten Hintergrundbetrieb aktivieren"
+        )
+        self.background_sync_enabled_checkbox.setChecked(
+            self.preferences.background_sync_enabled
+        )
+        self.background_sync_enabled_checkbox.stateChanged.connect(
+            self._background_sync_enabled_changed
+        )
+        self.background_day_checkbox = QCheckBox(
+            "Diesen Tag für Hintergrundübertragung freigeben"
+        )
+        self.background_day_checkbox.stateChanged.connect(
+            self._background_day_enabled_changed
+        )
+        self.background_sync_now_button = QPushButton(
+            "Freigegebene Tage jetzt sicher abgleichen"
+        )
+        self.background_sync_now_button.clicked.connect(
+            lambda: self._start_background_sync(manual=True)
+        )
+        self.background_sync_status_label = QLabel(
+            "Hintergrundbetrieb ist deaktiviert."
+        )
+        self.background_sync_status_label.setWordWrap(True)
+        web_layout.addWidget(self.web_connection_label)
+        web_layout.addWidget(self.web_settings_button)
+        web_layout.addLayout(web_actions)
+        web_layout.addWidget(self.background_sync_enabled_checkbox)
+        web_layout.addWidget(self.background_day_checkbox)
+        web_layout.addWidget(self.background_sync_now_button)
+        web_layout.addWidget(self.background_sync_status_label)
+        sidebar_layout.addWidget(web_group)
 
         controls_group = QGroupBox("Automation")
         controls_layout = QVBoxLayout(controls_group)
@@ -943,6 +1067,7 @@ class MainWindow(QMainWindow):
         self._update_calendar_formats(self.calendar_widget, qdate)
         self._update_today_button_state(qdate)
         self._set_status("bereit")
+        self._refresh_background_controls()
         logger.info("Loaded day %s with %s blocks", day, len(self.blocks))
 
     def _update_today_button_state(self, selected_date: QDate) -> None:
@@ -951,6 +1076,11 @@ class MainWindow(QMainWindow):
     def _persist_current_day(self) -> None:
         self.service.save_day(self.current_date, self.blocks)
         self.service.save_preferences(self.preferences)
+        if self.current_date in self.preferences.background_sync_days:
+            self.background_sync_state_service.mark_pending(
+                self.current_date, {block.id for block in self.blocks}
+            )
+            self._refresh_background_controls()
         logger.info("Saved day %s", self.current_date)
 
     def _refresh_lists(self) -> None:
@@ -1005,7 +1135,452 @@ class MainWindow(QMainWindow):
             and self.worker is None
         )
         self.lunch_expenses_checkbox.setEnabled(self.worker is None)
+        no_web_worker = (
+            self.sync_worker is None and self.background_sync_worker is None
+        )
+        web_ready = bool(self.blocks) and not blocking_issues and no_web_worker
+        self.load_zerf_button.setEnabled(no_web_worker)
+        self.delete_zerf_button.setEnabled(no_web_worker)
+        self.sync_preview_button.setEnabled(web_ready)
+        self.web_settings_button.setEnabled(no_web_worker)
+        self._refresh_background_controls()
         self._update_lunch_expenses_checkbox()
+
+    def _open_web_settings(self) -> None:
+        dialog = ConnectionDialog(self.preferences, self.credential_service, self)
+        if not dialog.exec():
+            return
+        self.service.save_preferences(self.preferences)
+        if dialog.last_status is not None:
+            self.web_connection_label.setText(
+                f"Verbunden als {dialog.last_status.username} · Zertifikat: "
+                f"{dialog.last_status.certificate_mode}"
+            )
+        else:
+            self.web_connection_label.setText("Konfiguration gespeichert; noch nicht getestet")
+        self._refresh_background_controls()
+
+    def _web_config(self) -> MesserliWebConfig:
+        return MesserliWebConfig(
+            self.preferences.web_base_url,
+            self.preferences.certificate_mode,
+            self.preferences.certificate_fingerprint,
+        )
+
+    def _web_credentials(self) -> tuple[str, str] | None:
+        username = self.preferences.web_username.strip()
+        try:
+            password = self.credential_service.get_password(username) or ""
+        except RuntimeError as exc:
+            QMessageBox.warning(self, "Messerli Web", str(exc))
+            return None
+        if not username or not password:
+            QMessageBox.information(
+                self,
+                "Messerli Web",
+                "Bitte zuerst Benutzername und Passwort unter „Verbindung konfigurieren“ hinterlegen.",
+            )
+            return None
+        return username, password
+
+    def _background_credentials(self) -> tuple[str, str] | None:
+        """Read credentials without opening dialogs from a timer callback."""
+        username = self.preferences.web_username.strip()
+        if not username:
+            return None
+        try:
+            password = self.credential_service.get_password(username) or ""
+        except RuntimeError:
+            return None
+        if not password:
+            return None
+        return username, password
+
+    def _configure_background_timer(self) -> None:
+        if self.preferences.background_sync_enabled:
+            self.background_sync_timer.start()
+            QTimer.singleShot(
+                BACKGROUND_SYNC_START_DELAY_SECONDS * 1000,
+                self._start_background_sync,
+            )
+        else:
+            self.background_sync_timer.stop()
+        self._refresh_background_controls()
+
+    def _background_sync_enabled_changed(self, state: int) -> None:
+        if self._updating_background_controls:
+            return
+        self.preferences.background_sync_enabled = state == Qt.Checked.value
+        self.service.save_preferences(self.preferences)
+        self._configure_background_timer()
+
+    def _background_day_enabled_changed(self, state: int) -> None:
+        if self._updating_background_controls:
+            return
+        enabled_days = set(self.preferences.background_sync_days)
+        if state == Qt.Checked.value:
+            enabled_days.add(self.current_date)
+            self.background_sync_state_service.mark_pending(
+                self.current_date, {block.id for block in self.blocks}
+            )
+        else:
+            enabled_days.discard(self.current_date)
+        self.preferences.background_sync_days = sorted(enabled_days)
+        self.service.save_preferences(self.preferences)
+        self._refresh_background_controls()
+
+    def _refresh_background_controls(self) -> None:
+        if not hasattr(self, "background_day_checkbox"):
+            return
+        self._updating_background_controls = True
+        try:
+            enabled = self.preferences.background_sync_enabled
+            day_enabled = self.current_date in self.preferences.background_sync_days
+            self.background_sync_enabled_checkbox.setChecked(enabled)
+            self.background_day_checkbox.setChecked(day_enabled)
+            busy = self.background_sync_worker is not None or self.sync_worker is not None
+            self.background_sync_enabled_checkbox.setEnabled(
+                self.background_sync_worker is None
+            )
+            self.background_day_checkbox.setEnabled(
+                self.background_sync_worker is None
+            )
+            self.background_sync_now_button.setEnabled(
+                enabled and bool(self.preferences.background_sync_days) and not busy
+            )
+            state = self.background_sync_state_service.get(self.current_date)
+            if not enabled:
+                text = "Hintergrundbetrieb ist deaktiviert. Freigegebene Tage bleiben gespeichert."
+            elif not day_enabled:
+                text = "Dieser Tag ist nicht für Hintergrundübertragung freigegeben."
+            elif state is None:
+                text = "Dieser Tag wartet auf den nächsten sicheren Abgleich."
+            else:
+                text = state.message
+            self.background_sync_status_label.setText(text)
+        finally:
+            self._updating_background_controls = False
+
+    def _start_background_sync(self, manual: bool = False) -> None:
+        if not self.preferences.background_sync_enabled:
+            return
+        if QApplication.activeModalWidget() is not None:
+            self.background_sync_status_label.setText(
+                "Hintergrundabgleich wartet, bis der geöffnete Dialog geschlossen ist."
+            )
+            return
+        if self.background_sync_worker is not None or self.sync_worker is not None:
+            return
+        enabled_days = sorted(set(self.preferences.background_sync_days))
+        if not enabled_days:
+            self.background_sync_status_label.setText(
+                "Kein Tag ist für Hintergrundübertragung freigegeben."
+            )
+            return
+        credentials = self._background_credentials()
+        if credentials is None:
+            self.background_sync_status_label.setText(
+                "Hintergrundbetrieb wartet auf ein sicher gespeichertes ZERF-Passwort."
+            )
+            return
+        try:
+            config = self._web_config()
+        except (RuntimeError, ValueError):
+            self.background_sync_status_label.setText(
+                "Hintergrundbetrieb wartet auf eine gültige ZERF-Verbindungskonfiguration."
+            )
+            return
+
+        username, password = credentials
+        day_snapshots = [
+            (day, self.service.load_day(day))
+            for day in enabled_days
+        ]
+        self.background_sync_status_label.setText(
+            "Freigegebene Tage werden gelesen und sicher abgeglichen …"
+        )
+        worker = BackgroundSyncWorker(
+            config,
+            username,
+            password,
+            day_snapshots,
+            self.service.storage.root_dir,
+            self,
+        )
+        self.background_sync_worker = worker
+        worker.completed.connect(
+            lambda result: self._background_sync_completed(result, manual)
+        )
+        worker.failed.connect(
+            lambda message: self._background_sync_failed(message, manual)
+        )
+        worker.finished.connect(self._background_sync_worker_finished)
+        self._set_background_busy(True)
+        worker.start()
+
+    def _background_sync_completed(self, result_obj: object, manual: bool) -> None:
+        if not isinstance(result_obj, BackgroundRunResult):
+            self._background_sync_failed(
+                "Der Hintergrundlauf lieferte kein gültiges Ergebnis.", manual
+            )
+            return
+        conflicts = sum(item.status == "conflict" for item in result_obj.days)
+        retries = sum(item.status == "retry" for item in result_obj.days)
+        self.web_connection_label.setText(
+            f"Hintergrundabgleich: {result_obj.successful_days} aktuell, "
+            f"{conflicts} Konflikt(e), {retries} vorgemerkt"
+        )
+        self._refresh_background_controls()
+        if manual and (conflicts or retries):
+            details = "\n".join(
+                f"• {item.day}: {item.message}" for item in result_obj.days
+            )
+            QMessageBox.warning(self, "Hintergrundabgleich", details)
+
+    def _background_sync_failed(self, message: str, manual: bool) -> None:
+        self.background_sync_status_label.setText(message)
+        self.web_connection_label.setText("Hintergrundabgleich wird später fortgesetzt")
+        if manual:
+            QMessageBox.warning(self, "Hintergrundabgleich", message)
+
+    def _background_sync_worker_finished(self) -> None:
+        worker = self.background_sync_worker
+        self.background_sync_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self._set_background_busy(False)
+        self._refresh_background_controls()
+
+    def _set_background_busy(self, busy: bool) -> None:
+        self.timeline.setEnabled(not busy)
+        self.date_edit.setEnabled(not busy)
+        self.copy_paste_button.setEnabled(not busy)
+        self.load_zerf_button.setEnabled(not busy and self.sync_worker is None)
+        self.delete_zerf_button.setEnabled(not busy and self.sync_worker is None)
+        self.sync_preview_button.setEnabled(
+            not busy and self.sync_worker is None and bool(self.blocks)
+        )
+        self.web_settings_button.setEnabled(not busy and self.sync_worker is None)
+
+    def _start_sync_preview(
+        self,
+        *,
+        execute_after: bool,
+        delete_after: bool = False,
+    ) -> None:
+        if self.sync_worker is not None or self.background_sync_worker is not None:
+            return
+        issues = self._blocking_validation_issues(self.service.validate_day(self.blocks))
+        if execute_after and issues:
+            QMessageBox.warning(
+                self, "ZERF-Vorschau", "\n".join(issue.message for issue in issues)
+            )
+            return
+        credentials = self._web_credentials()
+        if credentials is None:
+            return
+        try:
+            config = self._web_config()
+        except (RuntimeError, ValueError) as exc:
+            QMessageBox.warning(self, "Messerli Web", str(exc))
+            return
+        username, password = credentials
+        self._set_sync_busy(True, "ZERF-Tag wird gelesen und abgeglichen …")
+        worker = SyncPlanWorker(
+            config,
+            username,
+            password,
+            self.current_date,
+            self.blocks,
+            self.service.storage.root_dir,
+            self,
+            prepare_delete=delete_after,
+        )
+        self.sync_worker = worker
+        worker.completed.connect(
+            lambda inspection: self._sync_plan_completed(
+                inspection, execute_after, delete_after
+            )
+        )
+        worker.failed.connect(self._sync_failed)
+        worker.start()
+
+    def _sync_plan_completed(
+        self,
+        inspection_obj: object,
+        execute_after: bool,
+        delete_after: bool = False,
+    ) -> None:
+        self._finish_sync_worker()
+        if not isinstance(inspection_obj, DayInspectionResult):
+            self._sync_failed("Ungültiges ZERF-Prüfergebnis.")
+            return
+        self.web_connection_label.setText(
+            f"Tagesabruf erfolgreich · {inspection_obj.date} · "
+            f"{len(inspection_obj.remote_entries)} ZERF-Einträge"
+        )
+        plan = inspection_obj.sync_plan
+        self.remote_cost_types = list(plan.available_cost_types)
+        dialog = SyncPreviewDialog(
+            inspection_obj,
+            execute_after,
+            self,
+            allow_delete=delete_after,
+        )
+        if not dialog.exec():
+            return
+        if dialog.result_action == "execute" and execute_after and plan.writable_actions:
+            self._start_sync_execution(plan)
+        elif dialog.result_action == "delete" and delete_after:
+            self._start_delete_execution(
+                inspection_obj,
+                dialog.selected_remote_entries(),
+            )
+
+    def _start_delete_execution(
+        self,
+        inspection: DayInspectionResult,
+        selected_entries: tuple[RemoteTimeEntry, ...],
+    ) -> None:
+        if not selected_entries:
+            return
+        confirmation = DeleteConfirmationDialog(
+            inspection.date, selected_entries, self
+        )
+        if not confirmation.exec():
+            return
+        credentials = self._web_credentials()
+        if credentials is None:
+            return
+        username, password = credentials
+        self._set_sync_busy(
+            True, "Ausgewählte ZERF-Einträge werden seriell gelöscht …"
+        )
+        worker = SyncDeleteWorker(
+            self._web_config(),
+            username,
+            password,
+            inspection,
+            {entry.remote_id for entry in selected_entries},
+            self.blocks,
+            self.service.storage.root_dir,
+            self,
+        )
+        self.sync_worker = worker
+        worker.completed.connect(self._delete_execution_completed)
+        worker.failed.connect(self._sync_failed)
+        worker.start()
+
+    def _delete_execution_completed(self, result_obj: object) -> None:
+        self._finish_sync_worker()
+        if not isinstance(result_obj, DeleteExecutionResult):
+            self._sync_failed("Ungültiges ZERF-Löschergebnis.")
+            return
+        items = result_obj.deletion.items
+        successes = sum(item.success for item in items)
+        failures = len(items) - successes
+        details = "\n".join(
+            f"• Recid {item.remote_id}: {item.message}" for item in items
+        ) or "Keine Löschaktion wurde ausgeführt."
+        if result_obj.inspection is not None:
+            refreshed = result_obj.inspection
+            self.remote_cost_types = list(
+                refreshed.sync_plan.available_cost_types
+            )
+            self.web_connection_label.setText(
+                f"Löschung geprüft · {successes} gelöscht · "
+                f"{len(refreshed.remote_entries)} ZERF-Einträge verbleiben"
+            )
+        else:
+            self.web_connection_label.setText(
+                f"Löschung: {successes} bestätigt, Tagesabruf fehlgeschlagen"
+            )
+            details += (
+                "\n\nDer vollständige Tagesstand konnte nicht neu geladen werden: "
+                + result_obj.refresh_error
+            )
+            failures += 1
+        if failures:
+            QMessageBox.warning(
+                self,
+                "ZERF-Löschung",
+                f"{successes} erfolgreich, {failures} fehlgeschlagen.\n\n{details}",
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "ZERF-Löschung",
+                f"{successes} Einträge gelöscht und nachgeprüft.\n\n{details}",
+            )
+
+    def _start_sync_execution(self, plan: SyncPlan) -> None:
+        credentials = self._web_credentials()
+        if credentials is None:
+            return
+        username, password = credentials
+        self._set_sync_busy(True, "Bestätigte ZERF-Aktionen werden seriell übertragen …")
+        worker = SyncExecuteWorker(
+            self._web_config(),
+            username,
+            password,
+            plan,
+            self.blocks,
+            self.service.storage.root_dir,
+            self,
+        )
+        self.sync_worker = worker
+        worker.completed.connect(self._sync_execution_completed)
+        worker.failed.connect(self._sync_failed)
+        worker.start()
+
+    def _sync_execution_completed(self, result_obj: object) -> None:
+        self._finish_sync_worker()
+        items = getattr(result_obj, "items", ())
+        successes = sum(bool(item.success) for item in items)
+        failures = len(items) - successes
+        details = "\n".join(
+            f"• {item.local_block_id}: {item.message}" for item in items
+        ) or "Keine Schreibaktion war erforderlich."
+        if failures:
+            QMessageBox.warning(
+                self,
+                "ZERF-Synchronisation",
+                f"{successes} erfolgreich, {failures} fehlgeschlagen.\n\n{details}",
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "ZERF-Synchronisation",
+                f"{successes} Einträge erfolgreich verifiziert.\n\n{details}",
+            )
+        self.web_connection_label.setText(
+            f"Letzte Synchronisation: {successes} bestätigt, {failures} Fehler"
+        )
+
+    def _sync_failed(self, message: str) -> None:
+        self._finish_sync_worker()
+        self.web_connection_label.setText(f"Fehler: {message}")
+        QMessageBox.warning(self, "Messerli Web", message)
+
+    def _finish_sync_worker(self) -> None:
+        worker = self.sync_worker
+        self.sync_worker = None
+        if worker is not None:
+            worker.wait(1000)
+            worker.deleteLater()
+        self._set_sync_busy(False, "bereit")
+
+    def _set_sync_busy(self, busy: bool, status: str) -> None:
+        self._set_status(status)
+        if hasattr(self, "load_zerf_button"):
+            no_background_worker = self.background_sync_worker is None
+            self.load_zerf_button.setEnabled(not busy and no_background_worker)
+            self.delete_zerf_button.setEnabled(not busy and no_background_worker)
+            self.sync_preview_button.setEnabled(
+                not busy and no_background_worker and bool(self.blocks)
+            )
+            self.web_settings_button.setEnabled(not busy and no_background_worker)
+            self._refresh_background_controls()
 
     def _lunch_expenses_checkbox_changed(self, _state: int) -> None:
         if self._updating_lunch_expenses_checkbox:
@@ -1104,7 +1679,12 @@ class MainWindow(QMainWindow):
             remark=self.preferences.last_work_remark,
         )
         dialog = BlockEditorDialog(
-            block, self.templates, self.preferences, is_new=True, parent=self
+            block,
+            self.templates,
+            self.preferences,
+            is_new=True,
+            parent=self,
+            remote_cost_types=self.remote_cost_types,
         )
         if dialog.exec() and dialog.result_block:
             self.blocks.append(dialog.result_block)
@@ -1117,7 +1697,12 @@ class MainWindow(QMainWindow):
         if block is None:
             return
         dialog = BlockEditorDialog(
-            block, self.templates, self.preferences, is_new=False, parent=self
+            block,
+            self.templates,
+            self.preferences,
+            is_new=False,
+            parent=self,
+            remote_cost_types=self.remote_cost_types,
         )
         if not dialog.exec():
             return

@@ -5,6 +5,7 @@ from app.metadata import (
     APP_DATA_DIR_NAME,
     APP_EXECUTABLE_NAME,
     APP_NAME,
+    APP_UPDATE_CHANNEL_LABEL,
 )
 
 BLOCK_TYPE_WORK = "work"
@@ -17,6 +18,9 @@ WORK_REMARKS = [
     "Admin",
     "Projektleitung",
     "Meeting",
+    "Ing. Detailplanung",
+    "Ing. Programmierung",
+    "Ing. IBN",
     "Sys. AVOR",
     "Sys. Installation",
     "Sys. Rückbau",
@@ -39,6 +43,9 @@ REMARK_COLORS = {
     "Admin": "#A3B2C6",
     "Projektleitung": "#6F89AD",
     "Meeting": "#486583",
+    "Ing. Detailplanung": "#5B8DEF",
+    "Ing. Programmierung": "#4676C5",
+    "Ing. IBN": "#315B9B",
     "Fahrt": "#2FAF98",
     "Sys. AVOR": "#8CB2E3",
     "Sys. Installation": "#5C8FD5",
@@ -68,6 +75,9 @@ WORK_COST_TYPES = {
     "Projektleitung": "30.02",
     "Meeting": "30.03",
     "Fahrt": "30.04",
+    "Ing. Detailplanung": "30.05",
+    "Ing. Programmierung": "30.06",
+    "Ing. IBN": "30.07",
     "Sys. AVOR": "30.08",
     "Sys. Installation": "30.09",
     "Sys. Rückbau": "30.10",
@@ -76,6 +86,20 @@ WORK_COST_TYPES = {
     "Event Betreuung": "30.13",
     GENERAL_WORK_REMARK: "10",
 }
+
+WORK_COST_TYPE_LABELS = {code: label for label, code in WORK_COST_TYPES.items()}
+BREAK_COST_TYPE_CODE = "P"
+COMPENSATION_COST_TYPE_CODE = "K-ÜS"
+
+DEFAULT_WEB_BASE_URL = "https://webapp.rebsamen.net"
+DEFAULT_CERTIFICATE_FINGERPRINT = (
+    "286B0EA19A2CF22237A9E58AD96E9D27F136C49FFF1E4863509586FD63B18395"
+)
+CERTIFICATE_MODE_AUTOMATIC = "automatic"
+CERTIFICATE_MODE_STRICT = "strict"
+CERTIFICATE_MODE_PINNED = "pinned_certificate"
+TRANSFER_MODE_KEYBOARD = "keyboard"
+TRANSFER_MODE_WEBAPI = "webapi"
 
 SLOT_MINUTES = 15
 TIMELINE_START_HOUR = 0
@@ -87,6 +111,8 @@ MAX_FAVORITE_PROJECTS = 6
 
 DEFAULT_COUNTDOWN_SECONDS = 3
 DEFAULT_TYPING_INTERVAL = 0.12
+BACKGROUND_SYNC_INTERVAL_SECONDS = 5 * 60
+BACKGROUND_SYNC_START_DELAY_SECONDS = 10
 TARGET_PRODUCTIVE_MINUTES_BY_WEEKDAY = {
     0: 8 * 60 + 30,
     1: 8 * 60 + 30,

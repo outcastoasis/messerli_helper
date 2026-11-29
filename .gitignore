@@ -45,3 +45,7 @@ packaging/windows/version_info.txt
 # Windows system files
 Thumbs.db
 Desktop.ini
+
+# Lokale Update-Builds
+build-update/
+dist-update/
