@@ -109,11 +109,41 @@ def main(argv: list[str]) -> int:
                 {
                     "datei": path,
                     "routen": sorted(set(ROUTE.findall(text))),
+                    "spesen_urls": sorted(set(re.findall(r"/Spesen/[A-Za-z]+", text))),
                     "stellen": js_excerpts(text),
                 }
                 for path, text in resources
                 if TERMS.search(text)
             ]
+            # Vollständiger Code der Spesen-Seiten (Speichern/Löschen-Aufrufe).
+            for path, text in resources:
+                for marker in ("function SpesenEditPage", "function SpesenIndexPage"):
+                    start = text.find(marker)
+                    if start >= 0:
+                        report.setdefault("spesen_code", {})[marker] = text[start : start + 9000]
+            # Spesen-Daten der angegebenen Tage (nur lesend).
+            spesen: dict[str, Any] = {}
+            for day in days[:5]:
+                entry: dict[str, Any] = {}
+                try:
+                    entry["tagesliste"] = gateway._json_request(
+                        "GET", "/Spesen/GetDayListSet", params={"Datum": day}
+                    )
+                    entry["tageskonfiguration"] = gateway._json_request(
+                        "POST", "/Spesen/GetDayEditSet", data={"Datum": day}
+                    )
+                    details = []
+                    for item in (entry["tagesliste"] or {}).get("Items", []) or []:
+                        recid = item.get("Recid") if isinstance(item, dict) else None
+                        if recid:
+                            details.append(
+                                gateway._json_request("GET", f"/Spesen/GetSpesen/{recid}")
+                            )
+                    entry["details"] = details
+                except Exception as exc:
+                    entry["fehler"] = str(exc)
+                spesen[day] = entry
+            report["spesen_daten"] = spesen
             for day in days:
                 entry: dict[str, Any] = {}
                 try:
