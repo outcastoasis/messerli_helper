@@ -30,6 +30,8 @@ from app.integrations.messerli_web.errors import (
     ProjectResolutionError,
     RemoteBusinessError,
     SessionExpiredError,
+    describe_connection_error,
+    describe_http_status,
 )
 from app.integrations.messerli_web.mapper import (
     extract_cost_types,
@@ -252,7 +254,7 @@ class MesserliWebGateway:
                     "Die ZERF-Schreibantwort blieb unklar; vor einem neuen Versuch "
                     "muss der Tag erneut gelesen werden."
                 ) from exc
-            raise RemoteBusinessError(f"ZERF ist nicht erreichbar: {exc}") from exc
+            raise RemoteBusinessError(describe_connection_error(exc)) from exc
 
         if response.status_code in {401, 403} or response_is_login_page(response):
             if retry_login and not is_write and self.username and self._password:
@@ -267,7 +269,11 @@ class MesserliWebGateway:
                 )
             raise SessionExpiredError("Die ZERF-Sitzung ist abgelaufen.")
         if response.status_code >= 400:
-            raise RemoteBusinessError(f"ZERF meldet HTTP {response.status_code}.")
+            try:
+                body = response.text[:4000]
+            except Exception:
+                body = ""
+            raise RemoteBusinessError(describe_http_status(response.status_code, body))
         if allow_empty_response and not response.content.strip():
             return None
         content_type = response.headers.get("Content-Type", "").lower()

@@ -30,6 +30,8 @@ class TimeBlock:
     # Kept as a source-compatible facade for existing UI code and old JSON files.
     remark: str = ""
     custom_remark: str = ""
+    # Outlook-Termin, aus dem der Block angelegt wurde (verhindert Doppelte).
+    calendar_id: str = ""
 
     def __post_init__(self) -> None:
         if (
@@ -120,6 +122,7 @@ class TimeBlock:
             "legacy_remark": self.legacy_remark or self.remark,
             "remark": self.remark,
             "custom_remark": self.custom_remark,
+            "calendar_id": self.calendar_id,
         }
 
     @classmethod
@@ -136,4 +139,5 @@ class TimeBlock:
             legacy_remark=str(payload.get("legacy_remark", "")),
             remark=str(payload.get("remark", "")),
             custom_remark=str(payload.get("custom_remark", "")),
+            calendar_id=str(payload.get("calendar_id", "") or ""),
         )

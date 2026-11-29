@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from app.constants import (
@@ -26,9 +28,14 @@ from app.integrations.messerli_web.client import MesserliWebConfig
 from app.models.preferences import AppPreferences
 from app.services.credential_service import CredentialService
 from app.ui.sync_workers import ConnectionTestWorker
+from app.ui.template_panel import create_busy_bar
 
 
-class ConnectionDialog(QDialog):
+class ConnectionSettingsWidget(QWidget):
+    """Formular für die ZERF-Webapp-Verbindung (Seite «Webapp-ZERF»)."""
+
+    busy_changed = Signal(bool)
+
     def __init__(
         self,
         preferences: AppPreferences,
@@ -40,10 +47,10 @@ class ConnectionDialog(QDialog):
         self.credential_service = credential_service
         self.worker: ConnectionTestWorker | None = None
         self.last_status = None
-        self.setWindowTitle("Messerli Web konfigurieren")
-        self.setMinimumWidth(560)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
         form = QFormLayout()
         self.base_url_edit = QLineEdit(preferences.web_base_url)
         self.base_url_edit.setObjectName("WebBaseUrlEdit")
@@ -96,27 +103,25 @@ class ConnectionDialog(QDialog):
         actions.addWidget(self.test_button)
         layout.addLayout(actions)
 
+        self.progress_bar = create_busy_bar("ConnectionProgressBar")
+        layout.addWidget(self.progress_bar)
         self.status_label = QLabel("Noch nicht getestet")
+        self.status_label.setObjectName("ConnectionStatusLabel")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
-        self.button_box = QDialogButtonBox(
-            QDialogButtonBox.Save | QDialogButtonBox.Cancel
-        )
-        self.button_box.button(QDialogButtonBox.Save).setText("Speichern")
-        self.button_box.button(QDialogButtonBox.Cancel).setText("Abbrechen")
-        self.button_box.accepted.connect(self.accept)
-        self.button_box.rejected.connect(self.reject)
-        layout.addWidget(self.button_box)
 
-    def _config(self) -> MesserliWebConfig:
+    def _fingerprint(self) -> str:
+        return "".join(self.fingerprint_edit.text().split()).replace(":", "").upper()
+
+    def config(self) -> MesserliWebConfig:
         return MesserliWebConfig(
             self.base_url_edit.text().strip().rstrip("/"),
             self.certificate_combo.currentData(),
             self._fingerprint(),
         )
 
-    def _fingerprint(self) -> str:
-        return "".join(self.fingerprint_edit.text().split()).replace(":", "").upper()
+    # Rückwärtskompatibel
+    _config = config
 
     def _password(self) -> str:
         password = self.password_edit.text()
@@ -133,11 +138,12 @@ class ConnectionDialog(QDialog):
             QMessageBox.warning(self, "Passwort", str(exc))
             return
         self.password_edit.clear()
+        self.status_label.setStyleSheet("")
         self.status_label.setText("Passwort im Windows Credential Manager gespeichert.")
 
     def _test_connection(self) -> None:
         try:
-            config = self._config()
+            config = self.config()
             username = self.username_edit.text().strip()
             password = self._password()
             if not username or not password:
@@ -146,6 +152,7 @@ class ConnectionDialog(QDialog):
             QMessageBox.warning(self, "Messerli Web", str(exc))
             return
         self._set_busy(True)
+        self.status_label.setStyleSheet("")
         self.status_label.setText("Verbindung, Zertifikat und Anmeldung werden geprüft …")
         self.worker = ConnectionTestWorker(
             config, username, password, date.today().isoformat(), self
@@ -161,12 +168,14 @@ class ConnectionDialog(QDialog):
             CERTIFICATE_MODE_STRICT: "strikt geprüft",
             CERTIFICATE_MODE_PINNED: "Fingerabdruck exakt geprüft",
         }.get(status.certificate_mode, status.certificate_mode)
+        self.status_label.setStyleSheet("color: #166534;")
         self.status_label.setText(
             f"✓ Verbindung erfolgreich · Zertifikat: {mode} · Anmeldung: {status.username}"
         )
 
     def _test_failed(self, message: str) -> None:
-        self.status_label.setText(f"✗ {message}")
+        self.status_label.setStyleSheet("color: #B91C1C;")
+        self.status_label.setText(f"✗ Verbindung fehlgeschlagen\n{message}")
 
     def _worker_finished(self) -> None:
         if self.worker is not None:
@@ -177,17 +186,60 @@ class ConnectionDialog(QDialog):
     def _set_busy(self, busy: bool) -> None:
         self.test_button.setEnabled(not busy)
         self.store_password_button.setEnabled(not busy)
-        self.button_box.setEnabled(not busy)
+        self.progress_bar.setVisible(busy)
+        self.busy_changed.emit(busy)
 
-    def accept(self) -> None:
+    def is_busy(self) -> bool:
+        return self.worker is not None
+
+    def validate(self) -> bool:
+        if not self.base_url_edit.text().strip():
+            # Ohne Webadresse ist die Webapp schlicht nicht eingerichtet.
+            return True
         try:
-            self._config()
+            self.config()
         except (RuntimeError, ValueError) as exc:
             QMessageBox.warning(self, "Messerli Web", str(exc))
-            return
+            return False
+        return True
+
+    def apply(self) -> None:
         self.preferences.web_base_url = self.base_url_edit.text().strip().rstrip("/")
         self.preferences.web_username = self.username_edit.text().strip()
         self.preferences.transfer_mode = self.transfer_combo.currentData()
         self.preferences.certificate_mode = self.certificate_combo.currentData()
         self.preferences.certificate_fingerprint = self._fingerprint()
+
+
+class ConnectionDialog(QDialog):
+    """Einzelner Dialog nur mit der Verbindung (für Tests und Rückwärtskompatibilität)."""
+
+    def __init__(
+        self,
+        preferences: AppPreferences,
+        credential_service: CredentialService,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Messerli Web konfigurieren")
+        self.setMinimumWidth(560)
+        layout = QVBoxLayout(self)
+        self.settings = ConnectionSettingsWidget(preferences, credential_service, self)
+        layout.addWidget(self.settings)
+        self.button_box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        self.button_box.button(QDialogButtonBox.Save).setText("Speichern")
+        self.button_box.button(QDialogButtonBox.Cancel).setText("Abbrechen")
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        self.settings.busy_changed.connect(lambda busy: self.button_box.setEnabled(not busy))
+        layout.addWidget(self.button_box)
+
+    @property
+    def last_status(self):
+        return self.settings.last_status
+
+    def accept(self) -> None:
+        if not self.settings.validate():
+            return
+        self.settings.apply()
         super().accept()

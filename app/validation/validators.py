@@ -62,6 +62,22 @@ def validate_block(block: TimeBlock) -> list[ValidationIssue]:
             )
         )
 
+    if (
+        block.block_type == BLOCK_TYPE_WORK
+        and not block.project_number.strip()
+        and not block.cost_type_code.strip()
+    ):
+        # Typisch für übernommene Kalendertermine: eine klare Meldung statt drei.
+        label = f" «{block.effective_comment}»" if block.effective_comment else ""
+        issues.append(
+            ValidationIssue(
+                "assignment_required",
+                f"{block.start_time}–{block.end_time}{label}: Projekt und Kostenart zuweisen.",
+                block.id,
+            )
+        )
+        return issues
+
     if block.block_type == BLOCK_TYPE_WORK and not block.project_number.strip():
         issues.append(
             ValidationIssue(

@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QTimer, Qt
+from PySide6.QtCore import QDate, QSize, QTimer, Qt
 from PySide6.QtGui import QAction, QColor, QTextCharFormat
 from PySide6.QtWidgets import (
     QApplication,
@@ -50,7 +50,13 @@ from app.models.time_block import TimeBlock
 from app.integrations.messerli_web.client import MesserliWebConfig
 from app.services.credential_service import CredentialService
 from app.services.day_replace_service import ReplacePreview, ReplaceResult
+from app.services.calendar_service import (
+    CalendarDay,
+    block_from_candidate,
+    build_candidates,
+)
 from app.services.day_service import DayService
+from app.services.pc_activity_service import PcActivity
 from app.services.update_service import (
     AppUpdate,
     GitHubReleaseUpdater,
@@ -58,11 +64,13 @@ from app.services.update_service import (
     UpdateError,
 )
 from app.ui.block_editor import BlockEditorDialog
-from app.ui.connection_dialog import ConnectionDialog
+from app.ui.assistant_workers import CalendarLoadWorker, PcActivityWorker
+from app.ui.calendar_import_dialog import CalendarImportDialog
 from app.ui.replace_dialog import ReplaceConfirmationDialog
 from app.ui.responsive import target_window_height
 from app.ui.template_manager_dialog import TemplateManagerDialog
-from app.ui.template_panel import ProjectTemplatesWidget, create_busy_bar
+from app.ui.settings_dialog import PAGE_ABOUT, PAGE_WEBAPP, SettingsDialog
+from app.ui.template_panel import ProjectTemplatesWidget, asset_icon, create_busy_bar
 from app.ui.timeline_widget import DayTimelineWidget
 from app.ui.sync_preview_dialog import SyncPreviewDialog
 from app.ui.sync_workers import (
@@ -130,6 +138,8 @@ class MainWindow(QMainWindow):
             | None
         ) = None
         self.credential_service = CredentialService()
+        self.pc_activity_worker: PcActivityWorker | None = None
+        self.calendar_worker: CalendarLoadWorker | None = None
         self.update_check_worker: UpdateCheckWorker | None = None
         self.update_download_worker: UpdateDownloadWorker | None = None
         self.update_progress_dialog: QProgressDialog | None = None
@@ -148,6 +158,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(500, 560)
         self._fit_initial_size_to_display()
         self._build_ui()
+        self._apply_view_settings(reload_markers=False)
         self._load_day(self.current_date)
         if self.updater is not None:
             QTimer.singleShot(1500, self._check_for_updates_in_background)
@@ -204,6 +215,9 @@ class MainWindow(QMainWindow):
             self.update_check_worker.wait(2000)
         if self.sync_worker is not None and self.sync_worker.isRunning():
             self.sync_worker.wait(2000)
+        for reader in (self.pc_activity_worker, self.calendar_worker):
+            if reader is not None and reader.isRunning():
+                reader.wait(3000)
         super().closeEvent(event)
 
     def bring_to_front(self) -> None:
@@ -282,6 +296,21 @@ class MainWindow(QMainWindow):
         self.tutorial_button.setCursor(Qt.PointingHandCursor)
         self.tutorial_button.clicked.connect(self.start_tutorial)
         app_actions_layout.addWidget(self.tutorial_button)
+        self.settings_button = QToolButton()
+        self.settings_button.setObjectName("SettingsButton")
+        self.settings_button.setIcon(asset_icon("settings.svg"))
+        self.settings_button.setIconSize(QSize(18, 18))
+        self.settings_button.setFixedSize(34, 34)
+        self.settings_button.setCursor(Qt.PointingHandCursor)
+        self.settings_button.setToolTip("Einstellungen")
+        self.settings_button.setAccessibleName("Einstellungen")
+        self.settings_button.setStyleSheet(
+            "QToolButton#SettingsButton { background: #FFFFFF; border: 1px solid #CBD5E1;"
+            " border-radius: 8px; }"
+            "QToolButton#SettingsButton:hover { background: #F1F5F9; border-color: #64748B; }"
+        )
+        self.settings_button.clicked.connect(lambda: self._open_settings(PAGE_ABOUT))
+        app_actions_layout.addWidget(self.settings_button)
 
         self.date_edit = QDateEdit()
         self.date_edit.setCalendarPopup(True)
@@ -346,6 +375,17 @@ class MainWindow(QMainWindow):
         date_actions_layout.addWidget(date_nav_widget)
         date_actions_layout.addWidget(self.today_button)
         date_actions_layout.addWidget(self.copy_paste_button)
+        self.calendar_button = QPushButton("Kalender")
+        self.calendar_button.setObjectName("CalendarImportButton")
+        self.calendar_button.setIcon(asset_icon("calendar-plus.svg"))
+        self.calendar_button.setIconSize(QSize(16, 16))
+        self.calendar_button.setCursor(Qt.PointingHandCursor)
+        self.calendar_button.setToolTip(
+            "Kalendereinträge anlegen: Outlook-Termine dieses Tages als Einträge "
+            "ohne Projekt übernehmen (Titel = Bemerkung)."
+        )
+        self.calendar_button.clicked.connect(self._start_calendar_import)
+        date_actions_layout.addWidget(self.calendar_button)
 
         main_layout.addLayout(self.toolbar_layout)
         self._update_toolbar_layout(force=True)
@@ -461,6 +501,15 @@ class MainWindow(QMainWindow):
             1,
             alignment=Qt.AlignRight,
         )
+        self.pc_activity_label = QLabel("")
+        self.pc_activity_label.setObjectName("PcActivityLabel")
+        self.pc_activity_label.setStyleSheet("color: #0F766E;")
+        self.pc_activity_label.setToolTip(
+            "Erste Anmeldung bzw. erstes Aufwachen und letzte Abmeldung bzw. "
+            "Energiesparmodus laut Windows – nur zur Orientierung."
+        )
+        self.pc_activity_label.setVisible(False)
+        productivity_layout.addWidget(self.pc_activity_label, 2, 0, 1, 2)
         sidebar_layout.addWidget(productivity_group)
 
         lunch_group = QGroupBox("Mittagsspesen")
@@ -506,6 +555,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(lunch_group)
 
         web_group = QGroupBox("Messerli Web")
+        self.web_group = web_group
         web_layout = QVBoxLayout(web_group)
         web_layout.setContentsMargins(10, 14, 10, 10)
         self.web_connection_label = QLabel("Nicht verbunden")
@@ -1031,6 +1081,7 @@ class MainWindow(QMainWindow):
         self._update_calendar_formats(self.calendar_widget, qdate)
         self._update_today_button_state(qdate)
         self._set_status("bereit")
+        self._request_pc_activity()
         logger.info("Loaded day %s with %s blocks", day, len(self.blocks))
 
     def _update_today_button_state(self, selected_date: QDate) -> None:
@@ -1111,17 +1162,142 @@ class MainWindow(QMainWindow):
         self.web_settings_button.setEnabled(no_web_worker)
 
     def _open_web_settings(self) -> None:
-        dialog = ConnectionDialog(self.preferences, self.credential_service, self)
+        self._open_settings(PAGE_WEBAPP)
+
+    def _open_settings(self, page: str = PAGE_ABOUT) -> None:
+        dialog = SettingsDialog(
+            self.preferences,
+            self.credential_service,
+            self.service.storage.root_dir,
+            self,
+            start_page=page,
+        )
         if not dialog.exec():
             return
         self.service.save_preferences(self.preferences)
-        if dialog.last_status is not None:
+        status = dialog.last_connection_status
+        if status is not None:
             self.web_connection_label.setText(
-                f"Verbunden als {dialog.last_status.username} · Zertifikat: "
-                f"{dialog.last_status.certificate_mode}"
+                f"Verbunden als {status.username} · Zertifikat: {status.certificate_mode}"
             )
-        else:
-            self.web_connection_label.setText("Konfiguration gespeichert; noch nicht getestet")
+        self._apply_view_settings()
+
+    def _apply_view_settings(self, *, reload_markers: bool = True) -> None:
+        prefs = self.preferences
+        self.web_group.setVisible(prefs.show_web_tile)
+        self.calendar_button.setVisible(prefs.show_calendar_button)
+        if not prefs.show_pc_markers:
+            self.timeline.set_pc_markers(None, None)
+            self.pc_activity_label.setVisible(False)
+        elif reload_markers:
+            self._request_pc_activity()
+        self._update_toolbar_layout(force=True)
+
+    # ---------------------------------------------------------- PC-Zeiten
+    def _request_pc_activity(self) -> None:
+        if not self.preferences.show_pc_markers:
+            self.timeline.set_pc_markers(None, None)
+            self.pc_activity_label.setVisible(False)
+            return
+        if self.pc_activity_worker is not None:
+            # Ergebnis eines älteren Tages wird beim Eintreffen verworfen.
+            self._pc_activity_pending = True
+            return
+        self._pc_activity_pending = False
+        worker = PcActivityWorker(self.service.storage.root_dir, self.current_date, self)
+        self.pc_activity_worker = worker
+        worker.completed.connect(self._pc_activity_loaded)
+        worker.finished.connect(self._pc_activity_worker_finished)
+        worker.start()
+
+    def _pc_activity_loaded(self, activity: object) -> None:
+        if not isinstance(activity, PcActivity) or activity.day != self.current_date:
+            return
+        if not self.preferences.show_pc_markers:
+            return
+        self.timeline.set_pc_markers(activity.first_on, activity.last_off)
+        self.pc_activity_label.setText(activity.summary())
+        self.pc_activity_label.setVisible(activity.has_data)
+
+    def _pc_activity_worker_finished(self) -> None:
+        worker = self.pc_activity_worker
+        self.pc_activity_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if getattr(self, "_pc_activity_pending", False):
+            self._request_pc_activity()
+
+    # ------------------------------------------------------------ Kalender
+    def _start_calendar_import(self) -> None:
+        if self.calendar_worker is not None:
+            return
+        self.calendar_button.setEnabled(False)
+        self.calendar_button.setText("Kalender wird gelesen …")
+        self._update_toolbar_layout(force=True)
+        worker = CalendarLoadWorker(
+            self.current_date, self.preferences.calendar_mailbox, self
+        )
+        self.calendar_worker = worker
+        worker.completed.connect(self._calendar_loaded)
+        worker.failed.connect(self._calendar_failed)
+        worker.finished.connect(self._calendar_worker_finished)
+        worker.start()
+
+    def _calendar_worker_finished(self) -> None:
+        worker = self.calendar_worker
+        self.calendar_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self.calendar_button.setEnabled(True)
+        self.calendar_button.setText("Kalender")
+        self._update_toolbar_layout(force=True)
+
+    def _calendar_failed(self, message: str) -> None:
+        QMessageBox.warning(self, "Kalendereinträge anlegen", message)
+
+    def _calendar_loaded(self, result: object) -> None:
+        if not isinstance(result, CalendarDay):
+            return
+        if result.day != self.current_date:
+            QMessageBox.information(
+                self,
+                "Kalendereinträge anlegen",
+                "Der Tag wurde während des Lesens gewechselt. Bitte erneut auf "
+                "«Kalender» klicken.",
+            )
+            return
+        prefs = self.preferences
+        candidates = build_candidates(
+            result.day,
+            result.appointments,
+            self.blocks,
+            include_all_day=prefs.calendar_include_all_day,
+            include_free=prefs.calendar_include_free,
+            hide_private_titles=prefs.calendar_hide_private_titles,
+        )
+        if not candidates:
+            QMessageBox.information(
+                self,
+                "Kalendereinträge anlegen",
+                "Für diesen Tag sind in Outlook keine Termine eingetragen.",
+            )
+            return
+        dialog = CalendarImportDialog(result.day, result.mailbox, candidates, self)
+        if not dialog.exec():
+            return
+        new_blocks = [
+            block_from_candidate(result.day, candidate)
+            for candidate in dialog.selected_candidates()
+        ]
+        if not new_blocks:
+            return
+        self.blocks.extend(new_blocks)
+        self._persist_current_day()
+        self._refresh_lists()
+        self._set_day_action_status(
+            f"{len(new_blocks)} Termin{'e' if len(new_blocks) != 1 else ''} "
+            "übernommen – Projekte zuweisen"
+        )
 
     def _web_config(self) -> MesserliWebConfig:
         return MesserliWebConfig(
