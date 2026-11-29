@@ -61,7 +61,14 @@ HTTP_STATUS_HINTS = {
 
 def describe_http_status(status: int, body: str = "") -> str:
     """Verständliche Meldung für einen HTTP-Fehler inkl. möglicher Ursache."""
-    if any(hint in (body or "").casefold() for hint in LICENSE_HINTS):
+    lowered = (body or "").casefold()
+    if "500.30" in lowered or "failed to start" in lowered:
+        return (
+            f"HTTP {status} – Die ZERF-Webapp startet auf dem Server nicht (Serverfehler "
+            "500.30). Das betrifft alle Benutzer; bitte später erneut versuchen oder "
+            "die IT informieren."
+        )
+    if any(hint in lowered for hint in LICENSE_HINTS):
         return (
             f"HTTP {status} – Alle ZERF-Lizenzen sind besetzt. Bitte später erneut "
             "versuchen oder eine andere ZERF-Sitzung schliessen."
@@ -85,9 +92,21 @@ def describe_connection_error(exc: BaseException) -> str:
             "Zeitüberschreitung – die Webapp antwortet nicht. Netzwerk/VPN prüfen "
             "oder später erneut versuchen."
         )
+    import re
+
+    text = str(exc)
+    detail_match = re.search(r"\[(?:WinError|Errno) -?\d+\][^'\")\]]*", text)
+    detail = detail_match.group(0).strip() if detail_match else ""
+    if "10013" in text:
+        return (
+            "Die Verbindung wurde von Windows blockiert (Firewall bzw. Sicherheitssoftware "
+            "erlaubt Messerli Helper keinen Internetzugriff). Bitte die IT bitten, "
+            f"MesserliHelper.exe freizugeben. Details: {detail or text[:200]}"
+        )
     if isinstance(exc, requests.exceptions.ConnectionError):
         return (
             "Die Webapp ist nicht erreichbar. Netzwerk- bzw. VPN-Verbindung und "
             "die Webadresse prüfen."
+            + (f" Details: {detail}" if detail else "")
         )
     return f"Die Webapp ist nicht erreichbar: {exc}"

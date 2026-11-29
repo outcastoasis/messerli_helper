@@ -72,6 +72,9 @@ a = Analysis(
         "keyring.backends.Windows",
         "keyring.backends.fail",
         *collect_submodules("win32ctypes"),
+        # Wird in app/main.py dynamisch geladen und deshalb sonst nicht erkannt.
+        # Ohne dieses Modul bleibt der Ladebildschirm (App-Symbol) stehen.
+        "pyi_splash",
     ],
     hookspath=[],
     hooksconfig={},

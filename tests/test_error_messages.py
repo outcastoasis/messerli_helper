@@ -80,3 +80,10 @@ def test_json_request_http_error_uses_cause_text() -> None:
     gateway.request = lambda *args, **kwargs: failing
     with pytest.raises(MesserliWebError, match="HTTP 503 – Die Webapp ist vorübergehend"):
         gateway.get_day("2026-11-09")
+
+
+def test_server_app_failed_to_start_is_recognized() -> None:
+    body = "<title>HTTP Error 500.30 - ASP.NET Core app failed to start</title>"
+    message = describe_http_status(500, body)
+    assert "startet auf dem Server nicht" in message
+    assert "Lizenzen" not in message

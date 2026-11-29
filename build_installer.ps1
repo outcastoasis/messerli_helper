@@ -6,6 +6,11 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $repoRoot
+$python = Join-Path $repoRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $python)) {
+    throw "Build-Umgebung fehlt: $python. Einmalig einrichten mit: py -3.13 -m venv .venv; .venv\Scripts\python.exe -m pip install -r requirements-dev.txt"
+}
+
 
 $metadataScript = Join-Path $repoRoot "packaging\windows\write_build_metadata.py"
 $installerScript = Join-Path $repoRoot "packaging\windows\MesserliHelperInstaller.iss"
@@ -25,7 +30,7 @@ if (-not $SkipExeBuild) {
     }
 }
 
-python $metadataScript
+& $python $metadataScript
 if ($LASTEXITCODE -ne 0) {
     throw "Installer-Metadaten konnten nicht erzeugt werden (Exit Code $LASTEXITCODE)."
 }
