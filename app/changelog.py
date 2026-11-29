@@ -23,6 +23,8 @@ CHANGELOG: tuple[ChangelogEntry, ...] = (
             "«In Webapp überschreiben»: gleicht ZERF für den angezeigten Tag genau an "
             "den Helper an (anlegen, überschreiben, löschen; gesperrte Einträge bleiben), "
             "mit Vorschau, Sicherung und Nachprüfung.",
+            "Mittagsspesen auch über die Webapp: «Inkl. Mittagspesen» legt die Spese "
+            "(52 Mittagessen, Ansatz aus ZERF) auf dem Projekt der längsten Fahrt an.",
             "Projektvorlagen verwalten (Stift-Symbol): Vorlagen ein-/ausblenden (Auge), "
             "bearbeiten und Projekte aus der ZERF-Webapp suchen und übernehmen.",
             "Kalendereinträge anlegen: Outlook-Termine des Tages als Einträge ohne "

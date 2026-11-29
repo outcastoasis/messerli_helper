@@ -45,6 +45,11 @@ from app.models.sync import (
     SyncPlan,
 )
 from app.models.time_block import TimeBlock
+from app.services.expense_service import (
+    ExpenseAction,
+    ExpenseResult,
+    ExpenseService,
+)
 from app.services.sync_service import SyncService, _canonical_hash
 
 logger = logging.getLogger(__name__)
@@ -148,6 +153,7 @@ class ReplacePreview:
     deletes: tuple[RemoteTimeEntry, ...]
     kept_protected: tuple[RemoteTimeEntry, ...]
     snapshot_hash: str
+    expense_actions: tuple[ExpenseAction, ...] = ()
 
     @property
     def date(self) -> str:
@@ -167,7 +173,25 @@ class ReplacePreview:
 
     @property
     def has_changes(self) -> bool:
-        return bool(self.deletes or self.plan.writable_actions)
+        return bool(
+            self.deletes
+            or self.plan.writable_actions
+            or any(action.is_change for action in self.expense_actions)
+        )
+
+    @property
+    def expense_fingerprint(self) -> tuple:
+        return tuple(
+            (
+                action.kind,
+                action.remote.remote_id if action.remote else None,
+                action.remote.revision if action.remote else None,
+                (action.desired.project_recid, action.desired.cost_type_key, action.desired.amount)
+                if action.desired
+                else None,
+            )
+            for action in self.expense_actions
+        )
 
     @property
     def can_execute(self) -> bool:
@@ -188,6 +212,7 @@ class ReplaceResult:
     backup_path: str = ""
     message: str = ""
     remaining_entries: tuple[RemoteTimeEntry, ...] = field(default_factory=tuple)
+    expense_results: tuple[ExpenseResult, ...] = ()
 
     @property
     def verified(self) -> bool:
@@ -197,6 +222,7 @@ class ReplaceResult:
             and all(item.success for item in self.writes)
             and not self.unconfirmed_blocks
             and not self.unexpected_entries
+            and all(item.success for item in self.expense_results)
         )
 
 
@@ -214,7 +240,9 @@ class DayReplaceService:
         return self.sync.gateway
 
     # ------------------------------------------------------------------ Vorschau
-    def preview(self, day: str, blocks: list[TimeBlock]) -> ReplacePreview:
+    def preview(
+        self, day: str, blocks: list[TimeBlock], include_lunch_expense: bool = False
+    ) -> ReplacePreview:
         service = self.sync
         remote = sorted(
             self.gateway.get_day(day),
@@ -377,7 +405,16 @@ class DayReplaceService:
             context.duration_input_format,
         )
         inspection = DayInspectionResult(day, tuple(remote), context, plan)
+        try:
+            expense_actions = ExpenseService(self.gateway).plan(
+                day, blocks, include_lunch_expense, replace=True
+            )
+        except MesserliWebError as exc:
+            expense_actions = (
+                ExpenseAction("conflict", f"Spesen konnten nicht gelesen werden: {exc}"),
+            )
         return ReplacePreview(
+            expense_actions=expense_actions,
             inspection=inspection,
             deletes=tuple(deletes),
             kept_protected=tuple(kept),
@@ -398,16 +435,20 @@ class DayReplaceService:
 
     # --------------------------------------------------------------- Ausführung
     def execute(
-        self, approved: ReplacePreview, blocks: list[TimeBlock]
+        self,
+        approved: ReplacePreview,
+        blocks: list[TimeBlock],
+        include_lunch_expense: bool = False,
     ) -> ReplaceResult:
         day = approved.date
         if not approved.can_execute:
             raise DayReplaceError(
                 "Die Vorschau enthält Konflikte oder keine Änderungen; nichts geschrieben."
             )
-        current = self.preview(day, blocks)
+        current = self.preview(day, blocks, include_lunch_expense)
         if (
             current.plan.plan_id != approved.plan.plan_id
+            or current.expense_fingerprint != approved.expense_fingerprint
             or current.snapshot_hash != approved.snapshot_hash
         ):
             raise DayReplaceError(
@@ -465,11 +506,25 @@ class DayReplaceService:
         )
         after = self._safe_read(day)
         missing, unexpected = self._verify(current, after)
+        expense_results: tuple[ExpenseResult, ...] = ()
+        if all(item.success for item in run.items):
+            expense_results = tuple(
+                ExpenseService(self.gateway).execute(day, current.expense_actions)
+            )
+        elif any(action.is_change for action in current.expense_actions):
+            expense_results = (
+                ExpenseResult(
+                    False,
+                    "Mittagsspesen nicht übertragen, weil nicht alle Zeiteinträge "
+                    "bestätigt werden konnten.",
+                ),
+            )
         logger.info(
-            "ZERF day replaced date=%s deleted=%s written=%s verified=%s",
+            "ZERF day replaced date=%s deleted=%s written=%s expenses=%s verified=%s",
             day,
             sum(item.success for item in deletion_items),
             sum(item.success for item in run.items),
+            sum(item.success for item in expense_results),
             not missing and not unexpected,
         )
         return ReplaceResult(
@@ -480,6 +535,7 @@ class DayReplaceService:
             unexpected_entries=tuple(unexpected),
             backup_path=backup_path,
             remaining_entries=tuple(after),
+            expense_results=expense_results,
         )
 
     def _safe_read(self, day: str) -> list[RemoteTimeEntry]:

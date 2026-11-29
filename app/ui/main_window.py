@@ -1362,6 +1362,7 @@ class MainWindow(QMainWindow):
             self.blocks,
             self.service.storage.root_dir,
             self,
+            include_lunch_expense=self.lunch_expenses_checkbox.isChecked(),
         )
         self.sync_worker = worker
         worker.completed.connect(
@@ -1372,10 +1373,12 @@ class MainWindow(QMainWindow):
 
     def _sync_plan_completed(
         self,
-        inspection_obj: object,
+        preview_obj: object,
         execute_after: bool,
     ) -> None:
         self._finish_sync_worker()
+        inspection_obj = getattr(preview_obj, "inspection", preview_obj)
+        expense_actions = tuple(getattr(preview_obj, "expense_actions", ()))
         if not isinstance(inspection_obj, DayInspectionResult):
             self._sync_failed("Ungültiges ZERF-Prüfergebnis.")
             return
@@ -1385,10 +1388,15 @@ class MainWindow(QMainWindow):
         )
         plan = inspection_obj.sync_plan
         self.remote_cost_types = list(plan.available_cost_types)
-        dialog = SyncPreviewDialog(inspection_obj, execute_after, self)
+        dialog = SyncPreviewDialog(
+            inspection_obj, execute_after, self, expense_actions=expense_actions
+        )
         if not dialog.exec():
             return
-        if dialog.result_action == "execute" and execute_after and plan.writable_actions:
+        expense_changes = any(action.is_change for action in expense_actions)
+        if dialog.result_action == "execute" and execute_after and (
+            plan.writable_actions or expense_changes
+        ):
             self._start_sync_execution(plan)
 
     def _start_sync_execution(self, plan: SyncPlan) -> None:
@@ -1405,6 +1413,7 @@ class MainWindow(QMainWindow):
             self.blocks,
             self.service.storage.root_dir,
             self,
+            include_lunch_expense=self.lunch_expenses_checkbox.isChecked(),
         )
         self.sync_worker = worker
         worker.completed.connect(self._sync_execution_completed)
@@ -1416,8 +1425,11 @@ class MainWindow(QMainWindow):
         items = getattr(result_obj, "items", ())
         successes = sum(bool(item.success) for item in items)
         failures = len(items) - successes
+        expense_results = tuple(getattr(result_obj, "expense_results", ()))
+        failures += sum(not item.success for item in expense_results)
         details = "\n".join(
-            f"• {self._block_label(item.local_block_id)}: {item.message}" for item in items
+            [f"• {self._block_label(item.local_block_id)}: {item.message}" for item in items]
+            + [f"• {item.message}" for item in expense_results]
         ) or "Keine Schreibaktion war erforderlich."
         if failures:
             QMessageBox.warning(
@@ -1461,6 +1473,7 @@ class MainWindow(QMainWindow):
             self.blocks,
             self.service.storage.root_dir,
             self,
+            include_lunch_expense=self.lunch_expenses_checkbox.isChecked(),
         )
         self.sync_worker = worker
         worker.completed.connect(self._replace_preview_completed)
@@ -1497,6 +1510,7 @@ class MainWindow(QMainWindow):
             self.blocks,
             self.service.storage.root_dir,
             self,
+            include_lunch_expense=self.lunch_expenses_checkbox.isChecked(),
         )
         self.sync_worker = worker
         worker.completed.connect(self._replace_execution_completed)
@@ -1536,6 +1550,7 @@ class MainWindow(QMainWindow):
                     for entry in result_obj.unexpected_entries
                 )
             )
+        lines.extend(f"• {item.message}" for item in result_obj.expense_results)
         if result_obj.backup_path:
             lines.append(f"Sicherung des vorherigen ZERF-Tags:\n{result_obj.backup_path}")
         details = "\n\n".join(lines)

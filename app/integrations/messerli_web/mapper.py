@@ -10,6 +10,7 @@ from app.integrations.messerli_web.errors import ApiContractError
 from app.integrations.messerli_web.models import (
     RemoteCostType,
     RemoteDayContext,
+    RemoteExpense,
     RemoteProject,
     RemoteTimeEntry,
     SetTimeResult,
@@ -408,3 +409,49 @@ def map_set_time_result(payload: Any) -> SetTimeResult:
     if not error and remote_id <= 0:
         raise ApiContractError("SetZeit-Antwort enthält keine RecId.")
     return SetTimeResult(remote_id=remote_id, revision=revision, error_message=error)
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    text = str(value or "").strip().replace("'", "").replace(",", ".")
+    try:
+        return float(text)
+    except ValueError:
+        return default
+
+
+def map_expense(payload: dict[str, Any], expected_day: str = "") -> RemoteExpense:
+    """Spese aus GetSpesen (Detail) oder einer Zeile von Spesen/GetDayListSet."""
+    remote_id = _as_int(_value(payload, "Recid", "RecId"))
+    if remote_id <= 0:
+        raise ApiContractError("ZERF-Spese ohne Recid.")
+    raw_project = _value(payload, "Auftrag_Name", "Auftrag", default="") or ""
+    project_name_full = _clean_project_name(raw_project)
+    project_number = normalize_project_number(project_name_full)
+    project_name = (
+        project_name_full.split(":", 1)[1].strip() if ":" in project_name_full else ""
+    )
+    cost_name = str(_value(payload, "Kostenart_Name", default="") or "")
+    project_recid = _value(payload, "Auftrag_Recid", "AuftragRecid", default=None)
+    status = str(_value(payload, "ZerfStatus", "Status", default="") or "")
+    return RemoteExpense(
+        remote_id=remote_id,
+        revision=_as_int(_value(payload, "RevisionCount", "Revision", default=0)),
+        date=normalize_messerli_date(
+            _value(payload, "Datum", default=expected_day), expected_day
+        ),
+        project_recid=_as_int(project_recid) if project_recid not in (None, "") else None,
+        project_number=project_number,
+        cost_type_key=str(_value(payload, "Kostenart_Key", default="") or ""),
+        cost_type_code=normalize_cost_type_code(cost_name),
+        quantity=_as_float(_value(payload, "Menge", default=0)),
+        rate=_as_float(_value(payload, "Faktor", "Ansatz", default=0)),
+        amount=_as_float(_value(payload, "Betrag", default=0)),
+        comment=str(_value(payload, "Bemerkungen", "Bemerkung", default="") or ""),
+        status=status,
+        locked=_as_bool(_value(payload, "Gesperrt", "IsLocked", default=False)),
+        raw=dict(payload),
+        project_name=project_name,
+        cost_type_name=cost_name,
+    )

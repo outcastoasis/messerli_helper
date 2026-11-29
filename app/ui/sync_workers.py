@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
@@ -14,10 +15,38 @@ from app.services.day_replace_service import (
     ReplacePreview,
     RevisionAwareGateway,
 )
+from app.services.expense_service import ExpenseAction, ExpenseResult, ExpenseService
 from app.services.sync_service import SyncService
 from app.services.sync_state_service import SyncStateService
 
 ZERF_BACKUP_DIR_NAME = "zerf-sicherungen"
+
+
+@dataclass(frozen=True, slots=True)
+class TransferPreview:
+    """Vorschau für «Lokale Einträge übertragen» inkl. Mittagsspesen."""
+
+    inspection: object
+    expense_actions: tuple[ExpenseAction, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TransferResult:
+    run: object
+    expense_results: tuple[ExpenseResult, ...] = ()
+
+    @property
+    def items(self):
+        return getattr(self.run, "items", ())
+
+
+def _plan_expenses(gateway, day, blocks, include, *, replace):
+    from app.integrations.messerli_web.errors import MesserliWebError
+
+    try:
+        return ExpenseService(gateway).plan(day, blocks, include, replace=replace)
+    except MesserliWebError as exc:
+        return (ExpenseAction("conflict", f"Spesen konnten nicht gelesen werden: {exc}"),)
 
 
 @contextmanager
@@ -79,6 +108,7 @@ class SyncPlanWorker(QThread):
         blocks: list[TimeBlock],
         data_dir: Path,
         parent=None,
+        include_lunch_expense: bool = False,
     ) -> None:
         super().__init__(parent)
         self.config = config
@@ -87,13 +117,17 @@ class SyncPlanWorker(QThread):
         self.day = day
         self.blocks = _copy_blocks(blocks)
         self.data_dir = Path(data_dir)
+        self.include_lunch_expense = include_lunch_expense
 
     def run(self) -> None:
         try:
             with _logged_in_gateway(self.config, self.username, self.password) as gateway:
                 service = SyncService(gateway, SyncStateService(self.data_dir))
                 inspection = service.inspect(self.day, self.blocks)
-            self.completed.emit(inspection)
+                expenses = _plan_expenses(
+                    gateway, self.day, self.blocks, self.include_lunch_expense, replace=False
+                )
+            self.completed.emit(TransferPreview(inspection, expenses))
         except Exception as exc:
             self.failed.emit(str(exc))
         finally:
@@ -114,6 +148,7 @@ class SyncExecuteWorker(QThread):
         blocks: list[TimeBlock],
         data_dir: Path,
         parent=None,
+        include_lunch_expense: bool = False,
     ) -> None:
         super().__init__(parent)
         self.config = config
@@ -122,6 +157,7 @@ class SyncExecuteWorker(QThread):
         self.preview_plan = preview_plan
         self.blocks = _copy_blocks(blocks)
         self.data_dir = Path(data_dir)
+        self.include_lunch_expense = include_lunch_expense
 
     def run(self) -> None:
         try:
@@ -141,7 +177,20 @@ class SyncExecuteWorker(QThread):
                         for action in current_plan.writable_actions
                     },
                 )
-            self.completed.emit(result)
+                expense_results: tuple[ExpenseResult, ...] = ()
+                if all(item.success for item in result.items):
+                    actions = _plan_expenses(
+                        gateway, self.preview_plan.date, self.blocks,
+                        self.include_lunch_expense, replace=False,
+                    )
+                    expense_results = tuple(
+                        ExpenseService(gateway).execute(self.preview_plan.date, actions)
+                    ) + tuple(
+                        ExpenseResult(False, action.reason)
+                        for action in actions
+                        if action.kind == "conflict"
+                    )
+            self.completed.emit(TransferResult(result, expense_results))
         except Exception as exc:
             self.failed.emit(str(exc))
         finally:
@@ -164,6 +213,7 @@ class ReplacePreviewWorker(QThread):
         blocks: list[TimeBlock],
         data_dir: Path,
         parent=None,
+        include_lunch_expense: bool = False,
     ) -> None:
         super().__init__(parent)
         self.config = config
@@ -172,6 +222,7 @@ class ReplacePreviewWorker(QThread):
         self.day = day
         self.blocks = _copy_blocks(blocks)
         self.data_dir = Path(data_dir)
+        self.include_lunch_expense = include_lunch_expense
 
     def run(self) -> None:
         try:
@@ -180,7 +231,9 @@ class ReplacePreviewWorker(QThread):
                     SyncService(gateway, SyncStateService(self.data_dir)),
                     self.data_dir / ZERF_BACKUP_DIR_NAME,
                 )
-                preview = service.preview(self.day, self.blocks)
+                preview = service.preview(
+                    self.day, self.blocks, self.include_lunch_expense
+                )
             self.completed.emit(preview)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -204,6 +257,7 @@ class ReplaceExecuteWorker(QThread):
         blocks: list[TimeBlock],
         data_dir: Path,
         parent=None,
+        include_lunch_expense: bool = False,
     ) -> None:
         super().__init__(parent)
         self.config = config
@@ -212,6 +266,7 @@ class ReplaceExecuteWorker(QThread):
         self.preview = preview
         self.blocks = _copy_blocks(blocks)
         self.data_dir = Path(data_dir)
+        self.include_lunch_expense = include_lunch_expense
 
     def run(self) -> None:
         try:
@@ -220,7 +275,9 @@ class ReplaceExecuteWorker(QThread):
                     SyncService(gateway, SyncStateService(self.data_dir)),
                     self.data_dir / ZERF_BACKUP_DIR_NAME,
                 )
-                result = service.execute(self.preview, self.blocks)
+                result = service.execute(
+                    self.preview, self.blocks, self.include_lunch_expense
+                )
             self.completed.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc))

@@ -80,7 +80,8 @@ def test_plan_worker_reads_revision_details_and_forgets_password(tmp_path, monke
     worker.run()
 
     assert len(completed) == 1
-    assert completed[0].remote_entries[0].revision == 7
+    assert completed[0].inspection.remote_entries[0].revision == 7
+    assert completed[0].expense_actions == ()  # Haken nicht gesetzt -> Spesen unberührt
     assert worker.password == ""
 
 

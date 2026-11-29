@@ -37,6 +37,7 @@ from app.integrations.messerli_web.mapper import (
     extract_cost_types,
     extract_projects,
     map_day_context,
+    map_expense,
     map_day_entries,
     map_set_time_result,
     map_time_entry,
@@ -46,12 +47,20 @@ from app.integrations.messerli_web.models import (
     ConnectionStatus,
     RemoteCostType,
     RemoteDayContext,
+    RemoteExpense,
     RemoteProject,
     RemoteTimeEntry,
     SetTimeResult,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _as_positive_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _matching_projects(
@@ -472,6 +481,114 @@ class MesserliWebGateway:
             raise RemoteBusinessError(result.error_message)
         logger.info("ZERF SetZeit returned remote_id=%s", result.remote_id)
         return result
+
+    # ------------------------------------------------------------------ Spesen
+    # Spesen liegen im Bereich "Zeit" unter dem Controller "Spesen" und nutzen
+    # bei Aufträgen/Kostenarten kostenartType=2 (Zeiten: 1).
+    def get_expense_day(self, day: str) -> list[RemoteExpense]:
+        day = self._validate_day(day)
+        payload = self._json_request(
+            "GET", "/Zeit/Spesen/GetDayListSet", params={"Datum": day}
+        )
+        items = payload.get("Items") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            raise ApiContractError("Spesen-Tagesliste enthält keine Items-Liste.")
+        result = []
+        for item in items:
+            if not isinstance(item, dict) or _as_positive_int(item.get("Recid")) <= 0:
+                continue  # Totalzeile (Recid -1)
+            result.append(self.get_expense(_as_positive_int(item.get("Recid")), day))
+        return result
+
+    def get_expense(self, remote_id: int, day: str = "") -> RemoteExpense:
+        if remote_id <= 0:
+            raise ValueError("Remote-ID muss positiv sein.")
+        payload = self._json_request("GET", f"/Zeit/Spesen/GetSpesen/{remote_id}")
+        if not isinstance(payload, dict):
+            raise ApiContractError("GetSpesen lieferte keine Spese.")
+        return map_expense(payload, day)
+
+    def get_expense_cost_types(
+        self, day: str, project_recid: int
+    ) -> tuple[list[RemoteCostType], dict[str, Any]]:
+        """Spesenarten eines Auftrags und die Ansatz-Info der Vorauswahl."""
+        day = self._validate_day(day)
+        payload = self._json_request(
+            "GET",
+            "/Zeit/Auftrag/GetDetailsByAuftrag",
+            params={"recidAuftrag": project_recid, "Datum": day, "kostenartType": 2},
+        )
+        info = payload.get("KostenartInfo") if isinstance(payload, dict) else None
+        return extract_cost_types(payload), info if isinstance(info, dict) else {}
+
+    def get_expense_rate(
+        self, day: str, project_recid: int, cost_type_key: str
+    ) -> float | None:
+        """Ansatz (z.B. CHF 16.00) einer Spesenart; None, wenn ZERF keinen liefert."""
+        day = self._validate_day(day)
+        try:
+            payload = self._json_request(
+                "GET",
+                "/Zeit/Auftrag/GetKostenartInfo",
+                params={
+                    "recidAuftrag": project_recid,
+                    "kostenartKey": cost_type_key,
+                    "datum": day,
+                },
+            )
+        except (RemoteBusinessError, ApiContractError):
+            return None
+        if isinstance(payload, dict):
+            info = payload.get("KostenartInfo", payload)
+            if isinstance(info, dict) and info.get("Ansatz") not in (None, ""):
+                try:
+                    return float(str(info["Ansatz"]).replace(",", "."))
+                except ValueError:
+                    return None
+        return None
+
+    def set_expense(self, payload: dict[str, Any]) -> int:
+        if not self._authenticated or not self.anti_forgery_token:
+            raise AuthenticationError("Vor SetSpesen ist eine bestätigte Anmeldung erforderlich.")
+        response = self._json_request(
+            "POST",
+            "/Zeit/Spesen/SetSpesen",
+            data=payload,
+            retry_login=False,
+            is_write=True,
+        )
+        if not isinstance(response, dict):
+            raise ApiContractError("SetSpesen-Antwort ist kein JSON-Objekt.")
+        error = str(response.get("ErrorMessage") or "").strip()
+        if error:
+            raise RemoteBusinessError(error)
+        remote_id = _as_positive_int(response.get("RecId") or response.get("Recid"))
+        if remote_id <= 0:
+            raise ApiContractError("SetSpesen-Antwort enthält keine RecId.")
+        logger.info("ZERF SetSpesen returned remote_id=%s", remote_id)
+        return remote_id
+
+    def delete_expense(self, remote_id: int, day: str) -> None:
+        if remote_id <= 0:
+            raise ValueError("Remote-ID muss positiv sein.")
+        day = self._validate_day(day)
+        if not self._authenticated or not self.anti_forgery_token:
+            raise AuthenticationError(
+                "Vor DeleteSpesen ist eine bestätigte Anmeldung erforderlich."
+            )
+        payload = self._json_request(
+            "POST",
+            f"/Zeit/Spesen/DeleteSpesen/{remote_id}",
+            data={"Datum": day},
+            retry_login=False,
+            is_write=True,
+            allow_empty_response=True,
+        )
+        if isinstance(payload, dict):
+            error = str(payload.get("ErrorMessage") or "").strip()
+            if error:
+                raise RemoteBusinessError(error)
+        logger.info("ZERF DeleteSpesen returned remote_id=%s date=%s", remote_id, day)
 
     def delete_time(self, remote_id: int, day: str) -> None:
         if remote_id <= 0:

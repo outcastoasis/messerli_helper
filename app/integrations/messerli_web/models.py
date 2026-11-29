@@ -91,3 +91,33 @@ class ConnectionStatus:
     authenticated: bool
     username: str = ""
     message: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteExpense:
+    """Eine Spese in ZERF (Bereich «Spesen», getrennt von den Zeiteinträgen)."""
+
+    remote_id: int
+    revision: int
+    date: str
+    project_recid: int | None = None
+    project_number: str = ""
+    cost_type_key: str = ""
+    cost_type_code: str = ""
+    quantity: float = 0.0
+    rate: float = 0.0
+    amount: float = 0.0
+    comment: str = ""
+    status: str = ""
+    locked: bool = False
+    raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+    project_name: str = ""
+    cost_type_name: str = ""
+
+    @property
+    def project_display(self) -> str:
+        if not self.project_number:
+            return "—"
+        if self.project_name and not self.project_name.startswith(self.project_number):
+            return f"{self.project_number}: {self.project_name}"
+        return self.project_name or self.project_number

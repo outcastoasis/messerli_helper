@@ -101,7 +101,9 @@ class ReplaceConfirmationDialog(QDialog):
         self.notice_label.setVisible(bool(self.notice_label.text()))
         self.notice_label.setStyleSheet(
             "color: #B91C1C; font-weight: 600;"
-            if preview.blocking_actions or not preview.plan.write_contract_complete
+            if preview.blocking_actions
+            or not preview.plan.write_contract_complete
+            or any(action.kind == "conflict" for action in preview.expense_actions)
             else "color: #334155;"
         )
         layout.addWidget(self.notice_label)
@@ -118,6 +120,14 @@ class ReplaceConfirmationDialog(QDialog):
         layout.addWidget(self.buttons)
 
     def _notice_text(self) -> str:
+        text = self._time_notice_text()
+        conflicts = [a.reason for a in self.preview.expense_actions if a.kind == "conflict"]
+        if conflicts:
+            note = "Mittagsspesen werden nicht übertragen: " + " ".join(conflicts)
+            text = f"{text}\n{note}" if text else note
+        return text
+
+    def _time_notice_text(self) -> str:
         preview = self.preview
         if preview.blocking_actions:
             reasons = "\n".join(
@@ -192,4 +202,19 @@ class ReplaceConfirmationDialog(QDialog):
                     )
                 )
         rows.sort(key=lambda item: item[0])
-        return [(kind, values) for _start, kind, values in rows]
+        result = [(kind, values) for _start, kind, values in rows]
+        # Mittagsspesen (eigener ZERF-Bereich) am Schluss.
+        for action in preview.expense_actions:
+            desired, remote = action.desired, action.remote
+            project = (
+                desired.project_number if desired else remote.project_display if remote else "—"
+            )
+            cost = (
+                desired.cost_type_name if desired else remote.cost_type_name if remote else "52"
+            )
+            amount = desired.amount if desired else remote.amount if remote else None
+            hint = action.reason
+            if amount is not None:
+                hint = f"{amount:.2f} Fr. · {hint}"
+            result.append((action.kind, ["Spese", project or "—", cost or "52", "Mittag", hint]))
+        return result

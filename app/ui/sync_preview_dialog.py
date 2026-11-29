@@ -25,10 +25,13 @@ class SyncPreviewDialog(QDialog):
         inspection: DayInspectionResult,
         allow_execute: bool,
         parent=None,
+        *,
+        expense_actions: tuple = (),
     ) -> None:
         super().__init__(parent)
         self.inspection = inspection
         self.plan = inspection.sync_plan
+        self.expense_actions = tuple(expense_actions)
         self.result_action = "close"
         self.setWindowTitle(f"Lokale Einträge übertragen · {inspection.date}")
         self.resize(1080, 520)
@@ -132,15 +135,43 @@ class SyncPreviewDialog(QDialog):
         )
         layout.addWidget(self.summary_label)
 
+        self.expense_label = QLabel(self._expense_text())
+        self.expense_label.setObjectName("ExpensePreviewLabel")
+        self.expense_label.setWordWrap(True)
+        self.expense_label.setVisible(bool(self.expense_actions))
+        if any(action.kind == "conflict" for action in self.expense_actions):
+            self.expense_label.setStyleSheet("color: #B91C1C;")
+        layout.addWidget(self.expense_label)
+
         self.buttons = QDialogButtonBox(QDialogButtonBox.Close)
         self.buttons.rejected.connect(self.reject)
         self.execute_button: QPushButton | None = None
-        if allow_execute and plan.writable_actions and plan.write_contract_complete:
+        expense_changes = any(action.is_change for action in self.expense_actions)
+        if allow_execute and (
+            (plan.writable_actions and plan.write_contract_complete)
+            or (expense_changes and not plan.writable_actions)
+        ):
             self.execute_button = self.buttons.addButton(
                 "Angezeigte Änderungen übertragen", QDialogButtonBox.AcceptRole
             )
             self.execute_button.clicked.connect(self._accept_execute)
         layout.addWidget(self.buttons)
+
+    def _expense_text(self) -> str:
+        labels = {
+            "create": "wird angelegt",
+            "keep": "bereits vorhanden",
+            "update": "wird überschrieben",
+            "delete": "wird gelöscht",
+            "locked": "gesperrt, bleibt",
+        }
+        lines = []
+        for action in self.expense_actions:
+            if action.kind == "conflict":
+                lines.append(f"Mittagsspesen: {action.reason}")
+            else:
+                lines.append(f"{action.summary()} – {labels.get(action.kind, action.kind)}")
+        return "\n".join(lines)
 
     def _accept_execute(self) -> None:
         self.result_action = "execute"
