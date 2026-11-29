@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QProgressBar,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
@@ -31,6 +32,30 @@ def sort_templates(templates: list[ProjectTemplate]) -> list[ProjectTemplate]:
             item.id,
         ),
     )
+
+
+def create_busy_bar(object_name: str) -> QProgressBar:
+    """Schmaler, unbestimmter Ladebalken für laufende Webapp-Vorgänge."""
+    bar = QProgressBar()
+    bar.setObjectName(object_name)
+    bar.setRange(0, 0)
+    bar.setTextVisible(False)
+    bar.setFixedHeight(5)
+    bar.setStyleSheet(
+        f"""
+        QProgressBar#{object_name} {{
+            background: #E2E8F0;
+            border: none;
+            border-radius: 2px;
+        }}
+        QProgressBar#{object_name}::chunk {{
+            background: #38BDF8;
+            border-radius: 2px;
+        }}
+        """
+    )
+    bar.setVisible(False)
+    return bar
 
 
 def create_info_tag(text: str, accent: bool = False) -> QLabel:

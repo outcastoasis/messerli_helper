@@ -32,7 +32,7 @@ from app.constants import MAX_FAVORITE_PROJECTS, WORK_REMARKS
 from app.integrations.messerli_web.mapper import normalize_project_number
 from app.integrations.messerli_web.models import RemoteProject
 from app.models.project_template import ProjectTemplate
-from app.ui.template_panel import asset_icon, sort_templates
+from app.ui.template_panel import asset_icon, create_busy_bar, sort_templates
 from app.utils.paths import get_bundle_dir
 from app.validation.validators import has_duplicate_project_number
 
@@ -260,6 +260,8 @@ class TemplateManagerDialog(QDialog):
         controls.addWidget(self.load_projects_button)
         controls.addWidget(self.project_filter_edit, stretch=1)
         layout.addLayout(controls)
+        self.projects_progress_bar = create_busy_bar("ProjectsProgressBar")
+        layout.addWidget(self.projects_progress_bar)
 
         self.zerf_table = QTableWidget(0, 3)
         self.zerf_table.setObjectName("ZerfProjectsTable")
@@ -543,6 +545,7 @@ class TemplateManagerDialog(QDialog):
             return
         self._project_worker = worker
         self.load_projects_button.setEnabled(False)
+        self.projects_progress_bar.setVisible(True)
         self._set_zerf_status("ZERF-Projekte werden gesucht …")
         worker.completed.connect(self._projects_loaded)
         worker.failed.connect(self._projects_failed)
@@ -578,6 +581,7 @@ class TemplateManagerDialog(QDialog):
         if worker is not None:
             worker.deleteLater()
         self.load_projects_button.setEnabled(True)
+        self.projects_progress_bar.setVisible(False)
 
     def _populate_zerf_table(self) -> None:
         table = self.zerf_table

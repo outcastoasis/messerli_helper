@@ -227,6 +227,23 @@ def test_today_button_is_disabled_only_for_current_date(tmp_path) -> None:
     window.close()
 
 
+def test_web_progress_bar_is_thin_and_only_visible_while_busy(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(DayService(JsonStorage(tmp_path)))
+    window.show()
+    app.processEvents()
+
+    bar = window.web_progress_bar
+    assert bar.height() <= 6
+    assert not bar.isVisible()
+    window._set_sync_busy(True, "ZERF-Tag wird gelesen …")
+    assert bar.isVisible()
+    assert window.web_connection_label.text() == "ZERF-Tag wird gelesen …"
+    window._set_sync_busy(False, "bereit")
+    assert not bar.isVisible()
+    window.close()
+
+
 def test_sidebar_has_template_manager_icon_and_no_inline_form(tmp_path) -> None:
     QApplication.instance() or QApplication([])
     storage = JsonStorage(tmp_path)

@@ -62,7 +62,7 @@ from app.ui.connection_dialog import ConnectionDialog
 from app.ui.replace_dialog import ReplaceConfirmationDialog
 from app.ui.responsive import target_window_height
 from app.ui.template_manager_dialog import TemplateManagerDialog
-from app.ui.template_panel import ProjectTemplatesWidget
+from app.ui.template_panel import ProjectTemplatesWidget, create_busy_bar
 from app.ui.timeline_widget import DayTimelineWidget
 from app.ui.sync_preview_dialog import SyncPreviewDialog
 from app.ui.sync_workers import (
@@ -532,7 +532,9 @@ class MainWindow(QMainWindow):
         self.replace_day_button.clicked.connect(self._start_replace_preview)
         web_actions.addWidget(self.sync_preview_button)
         web_actions.addWidget(self.replace_day_button)
+        self.web_progress_bar = create_busy_bar("WebProgressBar")
         web_layout.addWidget(self.web_connection_label)
+        web_layout.addWidget(self.web_progress_bar)
         web_layout.addWidget(self.web_settings_button)
         web_layout.addLayout(web_actions)
         sidebar_layout.addWidget(web_group)
@@ -1410,7 +1412,9 @@ class MainWindow(QMainWindow):
             return
         self.timeline.setEnabled(not busy)
         self.date_edit.setEnabled(not busy)
+        self.web_progress_bar.setVisible(busy)
         if busy:
+            self.web_connection_label.setText(status)
             self.sync_preview_button.setEnabled(False)
             self.replace_day_button.setEnabled(False)
             self.web_settings_button.setEnabled(False)
