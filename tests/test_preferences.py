@@ -18,25 +18,27 @@ def test_preferences_default_tutorial_completed_is_false() -> None:
 
     assert loaded.tutorial_completed is False
     assert loaded.feature_tutorial_seen_version == ""
-    assert loaded.web_base_url == "https://webapp.rebsamen.net"
+    # Keine Firmenadresse im Code: die Webadresse wird im Verbindungsdialog gesetzt.
+    assert loaded.web_base_url == ""
+    assert loaded.certificate_fingerprint == ""
     assert loaded.transfer_mode == "keyboard"
-    assert loaded.background_sync_enabled is False
-    assert loaded.background_sync_days == []
     assert "password" not in loaded.to_dict()
 
 
-def test_background_sync_preferences_keep_only_unique_iso_days() -> None:
+def test_existing_web_settings_survive_and_old_background_fields_are_ignored() -> None:
     loaded = AppPreferences.from_dict(
         {
+            "web_base_url": "https://zerf.example.test",
+            "web_username": "tester",
+            "certificate_fingerprint": "AB" * 32,
             "background_sync_enabled": True,
-            "background_sync_days": [
-                "2026-09-14",
-                "invalid",
-                "2026-09-14",
-                "2026-09-15",
-            ],
+            "background_sync_days": ["2026-09-14"],
         }
     )
 
-    assert loaded.background_sync_enabled is True
-    assert loaded.background_sync_days == ["2026-09-14", "2026-09-15"]
+    assert loaded.web_base_url == "https://zerf.example.test"
+    assert loaded.web_username == "tester"
+    assert loaded.certificate_fingerprint == "AB" * 32
+    saved = loaded.to_dict()
+    assert "background_sync_enabled" not in saved
+    assert "background_sync_days" not in saved

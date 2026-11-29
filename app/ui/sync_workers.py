@@ -1,25 +1,36 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 from PySide6.QtCore import QThread, Signal
 
 from app.integrations.messerli_web.client import MesserliWebConfig, MesserliWebGateway
-from app.models.sync import (
-    DayInspectionResult,
-    DeleteExecutionResult,
-    SyncPlan,
-)
-from app.models.background_sync import BackgroundDayResult, BackgroundRunResult
+from app.models.sync import SyncPlan
 from app.models.time_block import TimeBlock
-from app.services.background_sync_service import (
-    BackgroundSyncService,
-    BackgroundSyncStateService,
+from app.services.day_replace_service import (
+    DayReplaceService,
+    ReplacePreview,
+    RevisionAwareGateway,
 )
 from app.services.sync_service import SyncService
 from app.services.sync_state_service import SyncStateService
-from app.storage.json_store import JsonStorage
+
+ZERF_BACKUP_DIR_NAME = "zerf-sicherungen"
+
+
+@contextmanager
+def _logged_in_gateway(
+    config: MesserliWebConfig, username: str, password: str
+) -> Iterator[RevisionAwareGateway]:
+    with MesserliWebGateway(config) as gateway:
+        gateway.login(username, password)
+        yield RevisionAwareGateway(gateway)
+
+
+def _copy_blocks(blocks: list[TimeBlock]) -> list[TimeBlock]:
+    return [TimeBlock.from_dict(block.to_dict()) for block in blocks]
 
 
 class ConnectionTestWorker(QThread):
@@ -53,6 +64,8 @@ class ConnectionTestWorker(QThread):
 
 
 class SyncPlanWorker(QThread):
+    """Liest den ZERF-Tag und plant «Lokale Einträge übertragen» (nur ergänzen)."""
+
     is_write_operation = False
     completed = Signal(object)
     failed = Signal(str)
@@ -66,64 +79,20 @@ class SyncPlanWorker(QThread):
         blocks: list[TimeBlock],
         data_dir: Path,
         parent=None,
-        *,
-        prepare_delete: bool = False,
     ) -> None:
         super().__init__(parent)
         self.config = config
         self.username = username
         self.password = password
         self.day = day
-        self.blocks = [TimeBlock.from_dict(block.to_dict()) for block in blocks]
+        self.blocks = _copy_blocks(blocks)
         self.data_dir = Path(data_dir)
-        self.prepare_delete = prepare_delete
 
     def run(self) -> None:
         try:
-            with MesserliWebGateway(self.config) as gateway:
-                gateway.login(self.username, self.password)
+            with _logged_in_gateway(self.config, self.username, self.password) as gateway:
                 service = SyncService(gateway, SyncStateService(self.data_dir))
                 inspection = service.inspect(self.day, self.blocks)
-                if self.prepare_delete:
-                    detailed_entries = []
-                    for entry in inspection.remote_entries:
-                        try:
-                            detailed = gateway.get_time_entry(entry.remote_id)
-                            if (
-                                detailed.remote_id != entry.remote_id
-                                or detailed.date != inspection.date
-                            ):
-                                raise RuntimeError(
-                                    "ZERF lieferte abweichende Eintragsdetails."
-                                )
-                            if not detailed.delete_guards_complete:
-                                raise RuntimeError(
-                                    "ZERF lieferte Revision, Status oder Schutzfelder nicht vollständig."
-                                )
-                            if entry.locked or entry.read_only_message.strip() or (
-                                entry.status.strip() and service._is_protected(entry)
-                            ):
-                                detailed = replace(
-                                    detailed,
-                                    locked=True,
-                                    read_only_message=entry.read_only_message
-                                    or "Der Eintrag ist in der Tagesliste geschützt.",
-                                )
-                        except Exception as exc:
-                            detailed = replace(
-                                entry,
-                                locked=True,
-                                read_only_message=(
-                                    "Löschvorprüfung nicht möglich: " + str(exc)
-                                ),
-                            )
-                        detailed_entries.append(detailed)
-                    inspection = DayInspectionResult(
-                        inspection.date,
-                        tuple(detailed_entries),
-                        inspection.day_context,
-                        inspection.sync_plan,
-                    )
             self.completed.emit(inspection)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -151,13 +120,12 @@ class SyncExecuteWorker(QThread):
         self.username = username
         self.password = password
         self.preview_plan = preview_plan
-        self.blocks = [TimeBlock.from_dict(block.to_dict()) for block in blocks]
+        self.blocks = _copy_blocks(blocks)
         self.data_dir = Path(data_dir)
 
     def run(self) -> None:
         try:
-            with MesserliWebGateway(self.config) as gateway:
-                gateway.login(self.username, self.password)
+            with _logged_in_gateway(self.config, self.username, self.password) as gateway:
                 service = SyncService(gateway, SyncStateService(self.data_dir))
                 current_plan = service.plan(self.preview_plan.date, self.blocks)
                 if current_plan.plan_id != self.preview_plan.plan_id:
@@ -180,8 +148,10 @@ class SyncExecuteWorker(QThread):
             self.password = ""
 
 
-class SyncDeleteWorker(QThread):
-    is_write_operation = True
+class ReplacePreviewWorker(QThread):
+    """Liest den ZERF-Tag und plant «In Webapp überschreiben» (nur lesend)."""
+
+    is_write_operation = False
     completed = Signal(object)
     failed = Signal(str)
 
@@ -190,8 +160,7 @@ class SyncDeleteWorker(QThread):
         config: MesserliWebConfig,
         username: str,
         password: str,
-        inspection: DayInspectionResult,
-        selected_remote_ids: set[int],
+        day: str,
         blocks: list[TimeBlock],
         data_dir: Path,
         parent=None,
@@ -200,40 +169,27 @@ class SyncDeleteWorker(QThread):
         self.config = config
         self.username = username
         self.password = password
-        self.inspection = inspection
-        self.selected_remote_ids = set(selected_remote_ids)
-        self.blocks = [TimeBlock.from_dict(block.to_dict()) for block in blocks]
+        self.day = day
+        self.blocks = _copy_blocks(blocks)
         self.data_dir = Path(data_dir)
 
     def run(self) -> None:
         try:
-            with MesserliWebGateway(self.config) as gateway:
-                gateway.login(self.username, self.password)
-                service = SyncService(gateway, SyncStateService(self.data_dir))
-                deletion = service.delete_selected(
-                    self.inspection.date,
-                    self.inspection.remote_entries,
-                    self.selected_remote_ids,
+            with _logged_in_gateway(self.config, self.username, self.password) as gateway:
+                service = DayReplaceService(
+                    SyncService(gateway, SyncStateService(self.data_dir)),
+                    self.data_dir / ZERF_BACKUP_DIR_NAME,
                 )
-                try:
-                    refreshed = service.inspect(
-                        self.inspection.date, self.blocks
-                    )
-                    refresh_error = ""
-                except Exception as exc:
-                    refreshed = None
-                    refresh_error = str(exc)
-            self.completed.emit(
-                DeleteExecutionResult(deletion, refreshed, refresh_error)
-            )
+                preview = service.preview(self.day, self.blocks)
+            self.completed.emit(preview)
         except Exception as exc:
             self.failed.emit(str(exc))
         finally:
             self.password = ""
 
 
-class BackgroundSyncWorker(QThread):
-    """Processes explicitly enabled days without retaining credentials."""
+class ReplaceExecuteWorker(QThread):
+    """Schreibt einen bestätigten «In Webapp überschreiben»-Plan."""
 
     is_write_operation = True
     completed = Signal(object)
@@ -244,7 +200,8 @@ class BackgroundSyncWorker(QThread):
         config: MesserliWebConfig,
         username: str,
         password: str,
-        enabled_days: list[tuple[str, list[TimeBlock]]],
+        preview: ReplacePreview,
+        blocks: list[TimeBlock],
         data_dir: Path,
         parent=None,
     ) -> None:
@@ -252,48 +209,52 @@ class BackgroundSyncWorker(QThread):
         self.config = config
         self.username = username
         self.password = password
-        self.enabled_days = [
-            (day, [TimeBlock.from_dict(block.to_dict()) for block in blocks])
-            for day, blocks in enabled_days
-        ]
+        self.preview = preview
+        self.blocks = _copy_blocks(blocks)
         self.data_dir = Path(data_dir)
 
     def run(self) -> None:
-        state_service = BackgroundSyncStateService(self.data_dir)
+        try:
+            with _logged_in_gateway(self.config, self.username, self.password) as gateway:
+                service = DayReplaceService(
+                    SyncService(gateway, SyncStateService(self.data_dir)),
+                    self.data_dir / ZERF_BACKUP_DIR_NAME,
+                )
+                result = service.execute(self.preview, self.blocks)
+            self.completed.emit(result)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        finally:
+            self.password = ""
+
+
+class ProjectLoadWorker(QThread):
+    """Lädt die in ZERF für einen Tag buchbaren Aufträge (nur lesend)."""
+
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        config: MesserliWebConfig,
+        username: str,
+        password: str,
+        day: str,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.config = config
+        self.username = username
+        self.password = password
+        self.day = day
+
+    def run(self) -> None:
         try:
             with MesserliWebGateway(self.config) as gateway:
                 gateway.login(self.username, self.password)
-                background = BackgroundSyncService(
-                    SyncService(gateway, SyncStateService(self.data_dir)),
-                    state_service,
-                )
-                results: list[BackgroundDayResult] = []
-                storage = JsonStorage(self.data_dir)
-                for day, blocks in self.enabled_days:
-                    current_blocks = storage.load_day(day)
-                    if [item.to_dict() for item in current_blocks] != [
-                        item.to_dict() for item in blocks
-                    ]:
-                        message = (
-                            "Die lokalen Blöcke wurden während des Starts geändert. "
-                            "Für diesen Tag wurde nichts geschrieben."
-                        )
-                        state_service.mark_retry(
-                            day, {block.id for block in current_blocks}, message
-                        )
-                        results.append(
-                            BackgroundDayResult(day, "retry", message)
-                        )
-                        continue
-                    results.append(background.run_day(day, blocks))
-            self.completed.emit(BackgroundRunResult(tuple(results)))
-        except Exception:
-            message = (
-                "Die Hintergrundverbindung ist fehlgeschlagen. Alle freigegebenen "
-                "Tage bleiben vorgemerkt und werden später erneut gelesen."
-            )
-            for day, blocks in self.enabled_days:
-                state_service.mark_retry(day, {block.id for block in blocks}, message)
-            self.failed.emit(message)
+                projects = gateway.get_projects(self.day)
+            self.completed.emit(projects)
+        except Exception as exc:
+            self.failed.emit(str(exc))
         finally:
             self.password = ""

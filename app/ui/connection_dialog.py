@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import date
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -47,6 +46,11 @@ class ConnectionDialog(QDialog):
         layout = QVBoxLayout(self)
         form = QFormLayout()
         self.base_url_edit = QLineEdit(preferences.web_base_url)
+        self.base_url_edit.setObjectName("WebBaseUrlEdit")
+        self.base_url_edit.setPlaceholderText("z.B. https://zerf.firma.ch")
+        self.base_url_edit.setToolTip(
+            "HTTPS-Adresse der ZERF-Webapp ohne Pfad, z.B. https://zerf.firma.ch"
+        )
         self.username_edit = QLineEdit(preferences.web_username)
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.Password)
@@ -64,19 +68,22 @@ class ConnectionDialog(QDialog):
         self.certificate_combo.setCurrentIndex(
             max(0, self.certificate_combo.findData(preferences.certificate_mode))
         )
-        fingerprint = " ".join(
-            preferences.certificate_fingerprint[index : index + 4]
-            for index in range(0, len(preferences.certificate_fingerprint), 4)
+        self.fingerprint_edit = QLineEdit(preferences.certificate_fingerprint)
+        self.fingerprint_edit.setObjectName("CertificateFingerprintEdit")
+        self.fingerprint_edit.setPlaceholderText(
+            "Optional – nur nötig bei eigenem Firmenzertifikat"
         )
-        self.fingerprint_label = QLabel(fingerprint)
-        self.fingerprint_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.fingerprint_label.setWordWrap(True)
+        self.fingerprint_edit.setToolTip(
+            "SHA-256-Fingerabdruck des Server-Zertifikats dieser Webadresse. "
+            "Wird nur verwendet, wenn die normale Zertifikatsprüfung scheitert "
+            "(Modus „Automatisch“) oder der Modus „Gepinntes Zertifikat“ gewählt ist."
+        )
         form.addRow("Webadresse", self.base_url_edit)
         form.addRow("Benutzername", self.username_edit)
         form.addRow("Passwort", self.password_edit)
         form.addRow("Übertragungsart", self.transfer_combo)
         form.addRow("Zertifikatsmodus", self.certificate_combo)
-        form.addRow("SHA-256-Fingerabdruck", self.fingerprint_label)
+        form.addRow("SHA-256-Fingerabdruck", self.fingerprint_edit)
         layout.addLayout(form)
 
         actions = QHBoxLayout()
@@ -95,16 +102,21 @@ class ConnectionDialog(QDialog):
         self.button_box = QDialogButtonBox(
             QDialogButtonBox.Save | QDialogButtonBox.Cancel
         )
+        self.button_box.button(QDialogButtonBox.Save).setText("Speichern")
+        self.button_box.button(QDialogButtonBox.Cancel).setText("Abbrechen")
         self.button_box.accepted.connect(self.accept)
         self.button_box.rejected.connect(self.reject)
         layout.addWidget(self.button_box)
 
     def _config(self) -> MesserliWebConfig:
         return MesserliWebConfig(
-            self.base_url_edit.text().strip(),
+            self.base_url_edit.text().strip().rstrip("/"),
             self.certificate_combo.currentData(),
-            self.preferences.certificate_fingerprint,
+            self._fingerprint(),
         )
+
+    def _fingerprint(self) -> str:
+        return "".join(self.fingerprint_edit.text().split()).replace(":", "").upper()
 
     def _password(self) -> str:
         password = self.password_edit.text()
@@ -173,8 +185,9 @@ class ConnectionDialog(QDialog):
         except (RuntimeError, ValueError) as exc:
             QMessageBox.warning(self, "Messerli Web", str(exc))
             return
-        self.preferences.web_base_url = self.base_url_edit.text().strip()
+        self.preferences.web_base_url = self.base_url_edit.text().strip().rstrip("/")
         self.preferences.web_username = self.username_edit.text().strip()
         self.preferences.transfer_mode = self.transfer_combo.currentData()
         self.preferences.certificate_mode = self.certificate_combo.currentData()
+        self.preferences.certificate_fingerprint = self._fingerprint()
         super().accept()

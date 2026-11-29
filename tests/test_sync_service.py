@@ -21,10 +21,6 @@ from app.models.time_block import TimeBlock
 from app.integrations.messerli_web.mapper import map_time_entry
 from app.services.sync_service import SyncService
 from app.services.sync_state_service import SyncLink, SyncStateService
-from app.services.background_sync_service import (
-    BackgroundSyncService,
-    BackgroundSyncStateService,
-)
 
 
 class FakeGateway:
@@ -131,79 +127,6 @@ def remote_work(comment="Programmierung", *, revision=1, locked=False) -> Remote
         locked,
         delete_guards_complete=True,
     )
-
-
-def test_background_sync_writes_enabled_day_once_and_resumes_idempotently(tmp_path) -> None:
-    gateway = FakeGateway()
-    state = BackgroundSyncStateService(tmp_path)
-    service = BackgroundSyncService(
-        SyncService(gateway, SyncStateService(tmp_path)), state
-    )
-
-    first = service.run_day("2026-09-07", [work_block()])
-    second = service.run_day("2026-09-07", [work_block()])
-
-    assert first.status == "succeeded"
-    assert second.status == "current"
-    assert len(gateway.posts) == 1
-    saved = state.get("2026-09-07")
-    assert saved is not None
-    assert saved.status == "current"
-    assert saved.pending_local_ids == ()
-    assert saved.last_success_at
-
-
-def test_background_sync_aborts_whole_day_before_write_when_one_block_conflicts(
-    tmp_path,
-) -> None:
-    conflicting = RemoteTimeEntry(
-        88,
-        1,
-        "2026-09-07",
-        "09:00",
-        "10:00",
-        77,
-        "12345",
-        "dynamic-30-06",
-        "30.06",
-        "Fremder Eintrag",
-        "STATUS_OFFEN",
-    )
-    clean = work_block()
-    blocked = TimeBlock.from_dict(
-        {
-            **work_block("Konflikt").to_dict(),
-            "id": "local-conflict",
-            "start_time": "09:00",
-            "end_time": "10:00",
-        }
-    )
-    gateway = FakeGateway([conflicting])
-    service = BackgroundSyncService(
-        SyncService(gateway, SyncStateService(tmp_path)),
-        BackgroundSyncStateService(tmp_path),
-    )
-
-    result = service.run_day("2026-09-07", [clean, blocked])
-
-    assert result.status == "conflict"
-    assert gateway.posts == []
-
-
-def test_background_state_file_contains_status_but_no_credentials(tmp_path) -> None:
-    state = BackgroundSyncStateService(tmp_path)
-    state.mark_retry(
-        "2026-09-07", {"local-work"}, "Verbindung fehlgeschlagen; später erneut."
-    )
-
-    content = (tmp_path / "sync" / "background_status.json").read_text(
-        encoding="utf-8"
-    )
-
-    assert "local-work" in content
-    assert "password" not in content.casefold()
-    assert "cookie" not in content.casefold()
-    assert state.get("2026-09-07").status == "retry"
 
 
 def test_existing_lunch_is_skipped_by_cost_type_and_interval(tmp_path) -> None:

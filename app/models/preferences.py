@@ -28,8 +28,6 @@ class AppPreferences:
     transfer_mode: str = TRANSFER_MODE_KEYBOARD
     certificate_mode: str = CERTIFICATE_MODE_AUTOMATIC
     certificate_fingerprint: str = DEFAULT_CERTIFICATE_FINGERPRINT
-    background_sync_enabled: bool = False
-    background_sync_days: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -46,12 +44,12 @@ class AppPreferences:
             "transfer_mode": self.transfer_mode,
             "certificate_mode": self.certificate_mode,
             "certificate_fingerprint": self.certificate_fingerprint,
-            "background_sync_enabled": self.background_sync_enabled,
-            "background_sync_days": sorted(set(self.background_sync_days)),
         }
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "AppPreferences":
+        # Felder älterer Versionen (z.B. der entfernte Hintergrundbetrieb)
+        # werden beim Laden ignoriert.
         raw_assignments = payload.get("project_badge_assignments", {})
         assignments: dict[str, int] = {}
         if isinstance(raw_assignments, dict):
@@ -84,28 +82,4 @@ class AppPreferences:
                     "certificate_fingerprint", DEFAULT_CERTIFICATE_FINGERPRINT
                 )
             ),
-            background_sync_enabled=bool(
-                payload.get("background_sync_enabled", False)
-            ),
-            background_sync_days=_valid_background_days(
-                payload.get("background_sync_days", [])
-            ),
         )
-
-
-def _valid_background_days(value: Any) -> list[str]:
-    """Keep only unique ISO dates from potentially older preference files."""
-    from datetime import date
-
-    if not isinstance(value, (list, tuple, set)):
-        return []
-    days: set[str] = set()
-    for item in value:
-        text = str(item).strip()
-        try:
-            parsed = date.fromisoformat(text)
-        except ValueError:
-            continue
-        if parsed.isoformat() == text:
-            days.add(text)
-    return sorted(days)

@@ -565,21 +565,22 @@ class TutorialController(QObject):
 
         return [
             TutorialStep(
-                title="Projektvorlagen auswählen und bearbeiten",
+                title="Projektvorlagen",
                 description=(
-                    "Hier siehst du die Liste aller gespeicherten Projekte. "
-                    "Wähle eine Vorlage aus, um sie darunter zu bearbeiten oder "
-                    "als Favorit hinzuzufügen beziehungsweise wieder zu entfernen."
+                    "Hier siehst du die Projektvorlagen, die beim Erfassen eines "
+                    "Zeitblocks angeboten werden. Mit einem Doppelklick öffnest du "
+                    "eine Vorlage zum Bearbeiten."
                 ),
                 host_resolver=lambda: self.window,
                 target_resolver=self._project_list_target,
             ),
             TutorialStep(
-                title="Vorlage bearbeiten",
+                title="Projektvorlagen verwalten",
                 description=(
-                    "Hier legst du eine Projektnummer an, setzt sie bei Bedarf als "
-                    "Favorit und wählst eine Standardbemerkung. Diese Kombination "
-                    "erspart dir später viele Klicks im Zeitblock-Dialog."
+                    "Über den Stift öffnest du die Vorlagenverwaltung. Dort legst du "
+                    "Projektnummern an, setzt Favoriten, wählst eine Standardbemerkung, "
+                    "blendest Vorlagen mit dem Auge aus und übernimmst Projekte direkt "
+                    "aus der ZERF-Webapp."
                 ),
                 host_resolver=lambda: self.window,
                 target_resolver=self._template_target,

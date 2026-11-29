@@ -468,7 +468,7 @@ class BlockEditorDialog(QDialog):
         self.project_combo.setMinimumContentsLength(16)
         self.project_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.project_combo.addItem("")
-        for template in self.templates:
+        for template in self._selectable_templates():
             self.project_combo.addItem(template.display_label(), template.id)
         layout.addWidget(self.project_combo)
 
@@ -1082,9 +1082,17 @@ class BlockEditorDialog(QDialog):
             return COMPENSATION_REMARK
         return ""
 
+    def _selectable_templates(self) -> list[ProjectTemplate]:
+        """Nur sichtbare Vorlagen werden zur Auswahl angeboten."""
+        return [template for template in self.templates if template.is_visible]
+
     def _favorite_templates(self) -> list[ProjectTemplate]:
         return sorted(
-            (template for template in self.templates if template.is_favorite),
+            (
+                template
+                for template in self._selectable_templates()
+                if template.is_favorite
+            ),
             key=lambda item: (item.project_number, item.display_name, item.id),
         )[:MAX_FAVORITE_PROJECTS]
 

@@ -1,17 +1,16 @@
-from dataclasses import replace
-
-import pytest
 from PySide6.QtCore import QCoreApplication
 
 from app.integrations.messerli_web.client import MesserliWebConfig
 from app.integrations.messerli_web.models import (
     ConnectionStatus,
     RemoteDayContext,
+    RemoteProject,
     RemoteTimeEntry,
 )
-from app.models.sync import DayInspectionResult, DeleteExecutionResult, SyncPlan
-from app.ui.sync_workers import SyncDeleteWorker, SyncPlanWorker
-from app.integrations.messerli_web.mapper import map_time_entry
+from app.services.day_replace_service import ReplacePreview
+from app.ui.sync_workers import ProjectLoadWorker, ReplacePreviewWorker, SyncPlanWorker
+
+CONFIG = MesserliWebConfig("https://zerf.example.test", "strict")
 
 
 class FakeGateway:
@@ -29,7 +28,7 @@ class FakeGateway:
                 status="offen",
             )
         ]
-        self.deleted_ids = []
+        self.logins = []
 
     def __enter__(self):
         return self
@@ -38,6 +37,7 @@ class FakeGateway:
         return None
 
     def login(self, username, password):
+        self.logins.append(username)
         return ConnectionStatus(True, "strict", True, True, username)
 
     def get_day(self, day):
@@ -45,6 +45,9 @@ class FakeGateway:
 
     def get_day_context(self, day):
         return RemoteDayContext(day, time_input_format=2, duration_input_format=2)
+
+    def get_projects(self, day):
+        return [RemoteProject(7, "25344", "25344: Neubau"), RemoteProject(8, "0.31", "Büro")]
 
     def get_time_entry(self, remote_id):
         entry = next(item for item in self.entries if item.remote_id == remote_id)
@@ -61,29 +64,13 @@ class FakeGateway:
             delete_guards_complete=True,
         )
 
-    def delete_time(self, remote_id, day):
-        self.deleted_ids.append(remote_id)
-        self.entries = [
-            entry for entry in self.entries if entry.remote_id != remote_id
-        ]
 
-
-def test_delete_preview_worker_loads_fresh_revision_details(tmp_path, monkeypatch) -> None:
+def test_plan_worker_reads_revision_details_and_forgets_password(tmp_path, monkeypatch) -> None:
     QCoreApplication.instance() or QCoreApplication([])
     gateway = FakeGateway()
-    monkeypatch.setattr(
-        "app.ui.sync_workers.MesserliWebGateway", lambda config: gateway
-    )
+    monkeypatch.setattr("app.ui.sync_workers.MesserliWebGateway", lambda config: gateway)
     completed = []
-    worker = SyncPlanWorker(
-        MesserliWebConfig("https://webapp.rebsamen.net", "strict"),
-        "tester",
-        "secret",
-        "2026-09-02",
-        [],
-        tmp_path,
-        prepare_delete=True,
-    )
+    worker = SyncPlanWorker(CONFIG, "tester", "secret", "2026-09-02", [], tmp_path)
     worker.completed.connect(completed.append)
 
     worker.run()
@@ -93,65 +80,35 @@ def test_delete_preview_worker_loads_fresh_revision_details(tmp_path, monkeypatc
     assert worker.password == ""
 
 
-def test_delete_worker_reloads_day_and_rebuilds_plan(tmp_path, monkeypatch) -> None:
+def test_replace_preview_worker_only_reads(tmp_path, monkeypatch) -> None:
     QCoreApplication.instance() or QCoreApplication([])
     gateway = FakeGateway()
-    detailed = gateway.get_time_entry(42)
-    inspection = DayInspectionResult(
-        "2026-09-02",
-        (detailed,),
-        RemoteDayContext("2026-09-02", time_input_format=2, duration_input_format=2),
-        SyncPlan("2026-09-02", (), "preview"),
-    )
-    monkeypatch.setattr(
-        "app.ui.sync_workers.MesserliWebGateway", lambda config: gateway
-    )
+    monkeypatch.setattr("app.ui.sync_workers.MesserliWebGateway", lambda config: gateway)
     completed = []
-    worker = SyncDeleteWorker(
-        MesserliWebConfig("https://webapp.rebsamen.net", "strict"),
-        "tester",
-        "secret",
-        inspection,
-        {42},
-        [],
-        tmp_path,
-    )
+    failed = []
+    worker = ReplacePreviewWorker(CONFIG, "tester", "secret", "2026-09-02", [], tmp_path)
     worker.completed.connect(completed.append)
+    worker.failed.connect(failed.append)
 
     worker.run()
 
-    assert gateway.deleted_ids == [42]
-    assert len(completed) == 1
-    result = completed[0]
-    assert isinstance(result, DeleteExecutionResult)
-    assert result.deletion.items[0].success
-    assert result.inspection is not None
-    assert result.inspection.remote_entries == ()
-    assert result.inspection.sync_plan.actions == ()
+    assert failed == []
+    assert isinstance(completed[0], ReplacePreview)
+    assert [entry.remote_id for entry in completed[0].deletes] == [42]
+    assert not (tmp_path / "zerf-sicherungen").exists()
     assert worker.password == ""
 
 
-@pytest.mark.parametrize("incomplete", [False, True])
-def test_delete_preview_keeps_day_protection_and_blocks_missing_detail_guards(tmp_path, monkeypatch, incomplete):
+def test_project_load_worker_returns_zerf_projects(monkeypatch) -> None:
     QCoreApplication.instance() or QCoreApplication([])
     gateway = FakeGateway()
-    gateway.entries = [replace(gateway.entries[0], locked=True)]
-    if incomplete:
-        detail = map_time_entry({
-            "Recid": 42, "Datum": "2026-09-02", "Von": "08.00", "Bis": "09.00",
-        })
-    else:
-        detail = replace(gateway.get_time_entry(42), locked=False)
-    monkeypatch.setattr(gateway, "get_time_entry", lambda remote_id: detail)
     monkeypatch.setattr("app.ui.sync_workers.MesserliWebGateway", lambda config: gateway)
     completed = []
-    worker = SyncPlanWorker(
-        MesserliWebConfig("https://webapp.rebsamen.net", "strict"),
-        "tester", "secret", "2026-09-02", [], tmp_path, prepare_delete=True,
-    )
+    worker = ProjectLoadWorker(CONFIG, "tester", "secret", "2026-09-02")
     worker.completed.connect(completed.append)
+
     worker.run()
-    assert len(completed) == 1
-    assert completed[0].remote_entries[0].locked
-    assert completed[0].remote_entries[0].read_only_message
-    assert gateway.deleted_ids == []
+
+    assert [project.number for project in completed[0]] == ["25344", "0.31"]
+    assert gateway.logins == ["tester"]
+    assert worker.password == ""

@@ -60,22 +60,22 @@ class AuthClient:
         self.calls.append((method, path, kwargs))
         if method == "GET" and path.startswith("/Account/Login"):
             return response(
-                "https://webapp.rebsamen.net/Account/Login",
+                "https://zerf.example.test/Account/Login",
                 200,
                 '<form><input name="__RequestVerificationToken" value="FORM-TOKEN"></form>',
             )
         if method == "POST":
             if self.login_success:
-                item = response("https://webapp.rebsamen.net/Account/Login", 302, "")
+                item = response("https://zerf.example.test/Account/Login", 302, "")
                 item.headers["Location"] = "/Zeit"
                 return item
             return response(
-                "https://webapp.rebsamen.net/Account/Login",
+                "https://zerf.example.test/Account/Login",
                 200,
                 '<input name="__RequestVerificationToken" value="NEW">',
             )
         return response(
-            "https://webapp.rebsamen.net/Application/InitAntiForgery",
+            "https://zerf.example.test/Application/InitAntiForgery",
             200,
             '"AJAX-TOKEN"',
             "application/json",
@@ -97,10 +97,10 @@ def test_bad_credentials_are_reported_without_echoing_password() -> None:
 
 
 def test_origin_policy_rejects_cross_host_redirect() -> None:
-    policy = OriginPolicy("https://webapp.rebsamen.net")
+    policy = OriginPolicy("https://zerf.example.test")
     with pytest.raises(OriginPolicyError):
         policy.validate_redirect(
-            "https://webapp.rebsamen.net/Account/Login", "https://evil.example/login"
+            "https://zerf.example.test/Account/Login", "https://evil.example/login"
         )
 
 
@@ -318,7 +318,7 @@ def test_gateway_resolves_colon_project_via_day_projects_and_caches_reads(
     monkeypatch,
 ) -> None:
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
     calls: list[str] = []
 
@@ -351,7 +351,7 @@ def test_gateway_resolves_unique_numbered_subproject_from_short_number(
     monkeypatch,
 ) -> None:
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
 
     def read(method, path, **kwargs):
@@ -379,7 +379,7 @@ def test_gateway_resolves_unique_numbered_subproject_from_short_number(
 
 def test_gateway_rejects_ambiguous_numbered_subprojects(monkeypatch) -> None:
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
 
     def read(method, path, **kwargs):
@@ -419,7 +419,7 @@ def test_project_search_requires_exactly_one_match_and_caches_failures(
     monkeypatch, search_items, message
 ) -> None:
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
     calls: list[str] = []
 
@@ -452,7 +452,7 @@ def test_project_search_requires_exactly_one_match_and_caches_failures(
 
 def test_gateway_caches_general_and_project_cost_types(monkeypatch) -> None:
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
     calls: list[str] = []
 
@@ -492,7 +492,7 @@ def test_gateway_caches_general_and_project_cost_types(monkeypatch) -> None:
 
 @pytest.mark.parametrize("project_payload", [{}, {"KostenartList": []}, {"KostenartList": [{"Text": "P : Pause"}]}])
 def test_empty_project_cost_types_never_fall_back_to_general(monkeypatch, project_payload):
-    gateway = MesserliWebGateway(MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT))
+    gateway = MesserliWebGateway(MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT))
     context = map_day_context({
         "KostenartList": [{"Key": "general-p", "Text": "P : Pause"}],
         "ZeitpunkteingabeFormat": 2, "ZeitdauereingabeFormat": 2,
@@ -521,9 +521,9 @@ def test_empty_project_cost_types_never_fall_back_to_general(monkeypatch, projec
     (503, "unavailable", "text/plain", RemoteBusinessError),
 ])
 def test_set_time_error_responses_are_not_retried(status, body, content_type, error_type):
-    gateway = MesserliWebGateway(MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT))
+    gateway = MesserliWebGateway(MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT))
     gateway.session = FakeSession([response(
-        "https://webapp.rebsamen.net/Zeit/Zeit/SetZeit", status, body, content_type
+        "https://zerf.example.test/Zeit/Zeit/SetZeit", status, body, content_type
     )])
     gateway._authenticated = True
     gateway.anti_forgery_token = "TEST-TOKEN"
@@ -533,7 +533,7 @@ def test_set_time_error_responses_are_not_retried(status, body, content_type, er
 
 
 def test_truncated_write_response_is_ambiguous_and_never_retried():
-    gateway = MesserliWebGateway(MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT))
+    gateway = MesserliWebGateway(MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT))
     gateway.session = FakeSession([requests.exceptions.ChunkedEncodingError("truncated")])
     gateway._authenticated = True
     gateway.anti_forgery_token = "TEST-TOKEN"
@@ -561,7 +561,7 @@ class FakeSession:
 
 def test_strict_certificate_failure_is_not_silently_accepted() -> None:
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
     gateway.session = FakeSession([requests.exceptions.SSLError("expired")])
     with pytest.raises(CertificateError):
@@ -571,7 +571,7 @@ def test_strict_certificate_failure_is_not_silently_accepted() -> None:
 def test_automatic_mode_falls_back_to_pin_only_for_safe_probe(monkeypatch) -> None:
     strict = FakeSession([requests.exceptions.SSLError("untrusted")])
     pinned_response = response(
-        "https://webapp.rebsamen.net/Account/Login", 200, "<html></html>"
+        "https://zerf.example.test/Account/Login", 200, "<html></html>"
     )
     pinned = FakeSession([pinned_response])
 
@@ -581,7 +581,7 @@ def test_automatic_mode_falls_back_to_pin_only_for_safe_probe(monkeypatch) -> No
     monkeypatch.setattr("app.integrations.messerli_web.client.build_session", sessions)
     gateway = MesserliWebGateway(
         MesserliWebConfig(
-            "https://webapp.rebsamen.net", CERTIFICATE_MODE_AUTOMATIC, PIN
+            "https://zerf.example.test", CERTIFICATE_MODE_AUTOMATIC, PIN
         )
     )
     assert gateway.request("GET", "/Account/Login") is pinned_response
@@ -589,14 +589,40 @@ def test_automatic_mode_falls_back_to_pin_only_for_safe_probe(monkeypatch) -> No
     assert len(strict.calls) == len(pinned.calls) == 1
 
 
-def test_pin_mode_cannot_be_used_for_another_origin() -> None:
-    with pytest.raises(ValueError, match="nur für"):
-        MesserliWebConfig("https://other.example", CERTIFICATE_MODE_PINNED, PIN)
+def test_web_address_is_configurable_and_required() -> None:
+    config = MesserliWebConfig("https://other.example", CERTIFICATE_MODE_PINNED, PIN)
+    assert config.base_url == "https://other.example"
+    with pytest.raises(RuntimeError, match="Webadresse"):
+        MesserliWebConfig("", CERTIFICATE_MODE_STRICT)
+    with pytest.raises(RuntimeError, match="(?i)fingerabdruck"):
+        MesserliWebConfig("https://other.example", CERTIFICATE_MODE_PINNED, "")
+
+
+def test_automatic_mode_without_fingerprint_never_falls_back_to_pinning(
+    monkeypatch,
+) -> None:
+    strict = FakeSession(
+        [requests.exceptions.SSLError("self signed certificate")]
+    )
+    created_modes = []
+
+    def sessions(mode, fingerprint=""):
+        created_modes.append(mode)
+        return strict
+
+    monkeypatch.setattr("app.integrations.messerli_web.client.build_session", sessions)
+    gateway = MesserliWebGateway(
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_AUTOMATIC, "")
+    )
+    with pytest.raises(RuntimeError, match="Zertifikat"):
+        gateway.request("GET", "/Account/Login")
+    assert created_modes == [CERTIFICATE_MODE_STRICT]
+    assert gateway.active_certificate_mode == CERTIFICATE_MODE_STRICT
 
 
 def test_write_connection_loss_is_ambiguous_and_never_blindly_retried() -> None:
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
     session = FakeSession([requests.exceptions.ConnectionError("lost")])
     gateway.session = session
@@ -609,7 +635,7 @@ def test_write_connection_loss_is_ambiguous_and_never_blindly_retried() -> None:
 
 def test_delete_time_uses_confirmed_route_day_and_write_guards(monkeypatch) -> None:
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
     gateway._authenticated = True
     gateway.anti_forgery_token = "TOKEN"
@@ -638,7 +664,7 @@ def test_delete_time_uses_confirmed_route_day_and_write_guards(monkeypatch) -> N
 
 def test_delete_connection_loss_is_ambiguous_and_never_retried() -> None:
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
     gateway.session = FakeSession([requests.exceptions.Timeout("lost")])
     gateway._authenticated = True
@@ -652,10 +678,10 @@ def test_delete_connection_loss_is_ambiguous_and_never_retried() -> None:
 
 def test_html_instead_of_json_is_a_contract_error() -> None:
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
     gateway.session = FakeSession(
-        [response("https://webapp.rebsamen.net/Zeit/Zeit/GetDayListSet", 200, "<h1>Error</h1>")]
+        [response("https://zerf.example.test/Zeit/Zeit/GetDayListSet", 200, "<h1>Error</h1>")]
     )
     with pytest.raises(ApiContractError, match="statt JSON"):
         gateway.get_day("2026-09-07")
@@ -663,30 +689,30 @@ def test_html_instead_of_json_is_a_contract_error() -> None:
 
 def test_expired_read_session_reauthenticates_exactly_once() -> None:
     login_redirect = response(
-        "https://webapp.rebsamen.net/Account/Login", 302, ""
+        "https://zerf.example.test/Account/Login", 302, ""
     )
     login_redirect.headers["Location"] = "/Zeit"
     session = FakeSession(
         [
             response(
-                "https://webapp.rebsamen.net/Account/Login",
+                "https://zerf.example.test/Account/Login",
                 200,
                 '<input name="__RequestVerificationToken" value="EXPIRED">',
             ),
             response(
-                "https://webapp.rebsamen.net/Account/Login",
+                "https://zerf.example.test/Account/Login",
                 200,
                 '<input name="__RequestVerificationToken" value="FORM">',
             ),
             login_redirect,
             response(
-                "https://webapp.rebsamen.net/Application/InitAntiForgery",
+                "https://zerf.example.test/Application/InitAntiForgery",
                 200,
                 '"NEW-AJAX"',
                 "application/json",
             ),
             response(
-                "https://webapp.rebsamen.net/Zeit/Zeit/GetDayListSet",
+                "https://zerf.example.test/Zeit/Zeit/GetDayListSet",
                 200,
                 '{"Items": []}',
                 "application/json",
@@ -694,7 +720,7 @@ def test_expired_read_session_reauthenticates_exactly_once() -> None:
         ]
     )
     gateway = MesserliWebGateway(
-        MesserliWebConfig("https://webapp.rebsamen.net", CERTIFICATE_MODE_STRICT)
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
     )
     gateway.session = session
     gateway.username = "tester"

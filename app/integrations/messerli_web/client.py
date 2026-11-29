@@ -25,6 +25,7 @@ from app.integrations.messerli_web.errors import (
     ApiContractError,
     AuthenticationError,
     CertificateError,
+    ConfigurationError,
     CostTypeResolutionError,
     ProjectResolutionError,
     RemoteBusinessError,
@@ -79,17 +80,24 @@ class MesserliWebConfig:
     read_timeout: float = 20.0
 
     def __post_init__(self) -> None:
-        policy = OriginPolicy(self.base_url)
-        if self.certificate_mode in {
-            CERTIFICATE_MODE_AUTOMATIC,
-            CERTIFICATE_MODE_PINNED,
-        }:
+        if not self.base_url.strip():
+            raise ConfigurationError(
+                "Bitte zuerst die Webadresse der ZERF-Webapp unter "
+                "„Verbindung konfigurieren“ eintragen."
+            )
+        OriginPolicy(self.base_url)
+        if self.certificate_mode == CERTIFICATE_MODE_PINNED:
+            # Der Fingerabdruck gehört zum Zertifikat der konfigurierten Adresse.
             normalize_fingerprint(self.certificate_fingerprint)
-            if policy.origin != ("https", "webapp.rebsamen.net", 443):
-                raise ValueError(
-                    "Automatischer oder gepinnter Zertifikatsmodus ist nur für "
-                    "https://webapp.rebsamen.net:443 zulässig."
-                )
+        elif (
+            self.certificate_mode == CERTIFICATE_MODE_AUTOMATIC
+            and self.certificate_fingerprint.strip()
+        ):
+            normalize_fingerprint(self.certificate_fingerprint)
+
+    @property
+    def has_fingerprint(self) -> bool:
+        return bool(self.certificate_fingerprint.strip())
 
 
 class MesserliWebGateway:
@@ -177,6 +185,7 @@ class MesserliWebGateway:
         except requests.exceptions.SSLError as exc:
             if (
                 self.config.certificate_mode == CERTIFICATE_MODE_AUTOMATIC
+                and self.config.has_fingerprint
                 and self.active_certificate_mode == CERTIFICATE_MODE_STRICT
                 and method in {"GET", "HEAD"}
             ):
