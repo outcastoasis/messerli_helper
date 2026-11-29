@@ -57,6 +57,7 @@ from app.services.calendar_service import (
 )
 from app.services.day_service import DayService
 from app.services.pc_activity_service import PcActivity
+from app.services.project_catalog_service import ProjectCatalogStore
 from app.services.update_service import (
     AppUpdate,
     GitHubReleaseUpdater,
@@ -74,7 +75,7 @@ from app.ui.template_panel import ProjectTemplatesWidget, asset_icon, create_bus
 from app.ui.timeline_widget import DayTimelineWidget
 from app.ui.sync_preview_dialog import SyncPreviewDialog
 from app.ui.sync_workers import (
-    ProjectLoadWorker,
+    ProjectCatalogWorker,
     ReplaceExecuteWorker,
     ReplacePreviewWorker,
     SyncExecuteWorker,
@@ -1617,23 +1618,27 @@ class MainWindow(QMainWindow):
         dialog = TemplateManagerDialog(
             self.templates,
             web_configured=self._web_is_configured(),
-            project_worker_factory=self._create_project_load_worker,
+            project_worker_factory=self._create_project_catalog_worker,
             projects_day=self.current_date,
             parent=self,
             selected_template_id=template_id,
+            catalog_store=ProjectCatalogStore(self.service.storage.root_dir),
         )
         dialog.templates_changed.connect(self._templates_updated)
         dialog.exec()
 
-    def _create_project_load_worker(
-        self, parent, search_text: str = ""
-    ) -> ProjectLoadWorker | None:
+    def _create_project_catalog_worker(self, parent) -> ProjectCatalogWorker | None:
         connection = self._web_connection_or_warn()
         if connection is None:
             return None
         config, username, password = connection
-        return ProjectLoadWorker(
-            config, username, password, self.current_date, parent, search_text
+        return ProjectCatalogWorker(
+            config,
+            username,
+            password,
+            self.current_date,
+            self.service.storage.root_dir,
+            parent,
         )
 
     def _lunch_expenses_checkbox_changed(self, _state: int) -> None:

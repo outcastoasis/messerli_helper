@@ -25,6 +25,8 @@ CHANGELOG: tuple[ChangelogEntry, ...] = (
             "mit Vorschau, Sicherung und Nachprüfung.",
             "Mittagsspesen auch über die Webapp: «Inkl. Mittagspesen» legt die Spese "
             "(52 Mittagessen, Ansatz aus ZERF) auf dem Projekt der längsten Fahrt an.",
+            "ZERF-Projektliste: alle buchbaren Aufträge werden geladen, lokal gespeichert "
+            "und sofort nach Nummer, Bezeichnung oder Kunde gefiltert.",
             "Projektvorlagen verwalten (Stift-Symbol): Vorlagen ein-/ausblenden (Auge), "
             "bearbeiten und Projekte aus der ZERF-Webapp suchen und übernehmen.",
             "Kalendereinträge anlegen: Outlook-Termine des Tages als Einträge ohne "

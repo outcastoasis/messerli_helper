@@ -22,6 +22,7 @@ class RemoteProject:
     recid: int
     number: str
     name: str = ""
+    customer: str = ""
 
     @property
     def display_text(self) -> str:

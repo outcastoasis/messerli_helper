@@ -16,6 +16,10 @@ from app.services.day_replace_service import (
     RevisionAwareGateway,
 )
 from app.services.expense_service import ExpenseAction, ExpenseResult, ExpenseService
+from app.services.project_catalog_service import (
+    ProjectCatalogStore,
+    collect_project_catalog,
+)
 from app.services.sync_service import SyncService
 from app.services.sync_state_service import SyncStateService
 
@@ -285,11 +289,13 @@ class ReplaceExecuteWorker(QThread):
             self.password = ""
 
 
-class ProjectLoadWorker(QThread):
-    """Sucht die in ZERF an einem Tag buchbaren Aufträge (nur lesend)."""
+class ProjectCatalogWorker(QThread):
+    """Lädt die Liste aller per Suche erreichbaren ZERF-Aufträge (nur lesend)
+    und speichert sie lokal, wenn sie vollständig ist."""
 
     completed = Signal(object)
     failed = Signal(str)
+    progress = Signal(str)
 
     def __init__(
         self,
@@ -297,35 +303,34 @@ class ProjectLoadWorker(QThread):
         username: str,
         password: str,
         day: str,
+        data_dir: Path,
         parent=None,
-        search_text: str = "",
     ) -> None:
         super().__init__(parent)
         self.config = config
         self.username = username
         self.password = password
         self.day = day
-        self.search_text = search_text
+        self.data_dir = Path(data_dir)
+
+    def _report(self, term: str, page: int, count: int) -> None:
+        label = f"«{term}»" if term else "zuletzt verwendete"
+        page_text = f", Seite {page}" if page else ""
+        self.progress.emit(f"{count} Projekte gefunden … (Suche {label}{page_text})")
 
     def run(self) -> None:
         try:
             with MesserliWebGateway(self.config) as gateway:
                 gateway.login(self.username, self.password)
-                projects = {
-                    item.recid: item
-                    for item in gateway.search_projects(self.day, self.search_text)
-                }
-                if not self.search_text.strip():
-                    # Ergänzend die Aufträge aus dem Tageskontext, falls vorhanden.
-                    try:
-                        projects.update(
-                            {item.recid: item for item in gateway.get_projects(self.day)}
-                        )
-                    except Exception:
-                        pass
-            self.completed.emit(
-                sorted(projects.values(), key=lambda item: (item.number.casefold(), item.recid))
-            )
+                catalog = collect_project_catalog(
+                    gateway,
+                    self.day,
+                    progress=self._report,
+                    should_cancel=self.isInterruptionRequested,
+                )
+            if catalog.complete:
+                ProjectCatalogStore(self.data_dir).save(catalog)
+            self.completed.emit(catalog)
         except Exception as exc:
             self.failed.emit(str(exc))
         finally:

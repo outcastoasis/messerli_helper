@@ -290,7 +290,7 @@ def test_template_manager_toggles_visibility_and_adds_zerf_projects() -> None:
     dialog = TemplateManagerDialog(
         templates,
         web_configured=True,
-        project_worker_factory=lambda parent, text: None,
+        project_worker_factory=lambda parent: None,
         projects_day="2026-09-07",
     )
     dialog.templates_changed.connect(changes.append)
@@ -304,7 +304,7 @@ def test_template_manager_toggles_visibility_and_adds_zerf_projects() -> None:
         [RemoteProject(7, "25344", "25344: Neubau Halle"), RemoteProject(8, "26001", "Umbau")]
     )
     assert dialog.zerf_table.rowCount() == 2
-    assert dialog.zerf_table.item(0, 2).text() == "bereits Vorlage"
+    assert dialog.zerf_table.item(0, 3).text() == "bereits Vorlage"
     assert not dialog.add_projects_button.isEnabled()
 
     dialog.zerf_table.selectAll()

@@ -166,7 +166,8 @@ def map_project(payload: Any) -> RemoteProject:
         name = display.split(":", 1)[1].strip() if ":" in display else display
     if not recid or not number:
         raise ApiContractError("Ein ZERF-Auftrag enthält keine ID oder Nummer.")
-    return RemoteProject(recid=recid, number=number, name=name)
+    customer = _clean_project_name(_value(payload, "Kunde", "Customer", default="") or "")
+    return RemoteProject(recid=recid, number=number, name=name, customer=customer)
 
 
 def _extract_project(entry: dict[str, Any]) -> tuple[int | None, str, str]:

@@ -8,7 +8,8 @@ from app.integrations.messerli_web.models import (
     RemoteTimeEntry,
 )
 from app.services.day_replace_service import ReplacePreview
-from app.ui.sync_workers import ProjectLoadWorker, ReplacePreviewWorker, SyncPlanWorker
+from app.services.project_catalog_service import ProjectCatalog, ProjectCatalogStore
+from app.ui.sync_workers import ProjectCatalogWorker, ReplacePreviewWorker, SyncPlanWorker
 
 CONFIG = MesserliWebConfig("https://zerf.example.test", "strict")
 
@@ -49,7 +50,7 @@ class FakeGateway:
     def get_projects(self, day):
         return [RemoteProject(8, "0.31", "Büro")]
 
-    def search_projects(self, day, search_text=""):
+    def search_projects(self, day, search_text="", **kwargs):
         self.searches = getattr(self, "searches", []) + [search_text]
         return [RemoteProject(7, "25344", "25344: Neubau")]
 
@@ -104,25 +105,22 @@ def test_replace_preview_worker_only_reads(tmp_path, monkeypatch) -> None:
     assert worker.password == ""
 
 
-def test_project_load_worker_returns_zerf_projects(monkeypatch) -> None:
+def test_project_catalog_worker_collects_and_saves(tmp_path, monkeypatch) -> None:
     QCoreApplication.instance() or QCoreApplication([])
     gateway = FakeGateway()
     monkeypatch.setattr("app.ui.sync_workers.MesserliWebGateway", lambda config: gateway)
     completed = []
-    worker = ProjectLoadWorker(CONFIG, "tester", "secret", "2026-09-02")
+    progress = []
+    worker = ProjectCatalogWorker(CONFIG, "tester", "secret", "2026-09-02", tmp_path)
     worker.completed.connect(completed.append)
+    worker.progress.connect(progress.append)
 
     worker.run()
 
-    assert [project.number for project in completed[0]] == ["0.31", "25344"]
+    catalog = completed[0]
+    assert isinstance(catalog, ProjectCatalog) and catalog.complete
+    assert [project.number for project in catalog.projects] == ["25344"]
+    assert progress and "Projekte gefunden" in progress[-1]
+    assert ProjectCatalogStore(tmp_path).load().projects == catalog.projects
     assert gateway.logins == ["tester"]
     assert worker.password == ""
-
-    searched = []
-    worker = ProjectLoadWorker(
-        CONFIG, "tester", "secret", "2026-09-02", search_text="Neubau"
-    )
-    worker.completed.connect(searched.append)
-    worker.run()
-    assert [project.number for project in searched[0]] == ["25344"]
-    assert gateway.searches[-1] == "Neubau"

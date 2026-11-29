@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import Callable
 
 from PySide6.QtCore import QSize, Qt, QThread, Signal
@@ -32,6 +32,7 @@ from app.constants import MAX_FAVORITE_PROJECTS, WORK_REMARKS
 from app.integrations.messerli_web.mapper import normalize_project_number
 from app.integrations.messerli_web.models import RemoteProject
 from app.models.project_template import ProjectTemplate
+from app.services.project_catalog_service import ProjectCatalog, ProjectCatalogStore
 from app.ui.template_panel import asset_icon, create_busy_bar, sort_templates
 from app.utils.paths import get_bundle_dir
 from app.validation.validators import has_duplicate_project_number
@@ -100,10 +101,11 @@ class TemplateManagerDialog(QDialog):
         templates: list[ProjectTemplate],
         *,
         web_configured: bool,
-        project_worker_factory: Callable[[QWidget, str], QThread | None] | None,
+        project_worker_factory: Callable[[QWidget], QThread | None] | None,
         projects_day: str,
         parent: QWidget | None = None,
         selected_template_id: str = "",
+        catalog_store: ProjectCatalogStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("TemplateManagerDialog")
@@ -118,6 +120,8 @@ class TemplateManagerDialog(QDialog):
         self._projects_day = projects_day
         self._project_worker: QThread | None = None
         self._remote_projects: list[RemoteProject] = []
+        self._catalog_store = catalog_store
+        self._catalog: ProjectCatalog | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 12)
@@ -230,42 +234,49 @@ class TemplateManagerDialog(QDialog):
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(8)
         layout.addWidget(self._section_title("Projekte aus der ZERF-Webapp"))
-        try:
-            day_text = date.fromisoformat(self._projects_day).strftime("%d.%m.%Y")
-        except ValueError:
-            day_text = self._projects_day
         layout.addWidget(
             self._caption(
-                f"Sucht die am {day_text} buchbaren Aufträge in ZERF (Suchbegriff optional, "
-                "Enter startet die Suche). Erst mit „Als Projektvorlage hinzufügen“ werden "
+                "Die Projektliste wird einmal aus ZERF geladen und lokal gespeichert. "
+                "Gefiltert wird sofort. Erst mit „Als Projektvorlage hinzufügen“ werden "
                 "die ausgewählten Projekte übernommen."
             )
         )
 
         controls = QHBoxLayout()
         controls.setSpacing(8)
-        self.load_projects_button = QPushButton("ZERF-Projekte laden")
+        self.load_projects_button = QPushButton("Projektliste aktualisieren")
         self.load_projects_button.setObjectName("LoadZerfProjectsButton")
-        self.load_projects_button.setIcon(asset_icon("download.svg"))
+        self.load_projects_button.setIcon(asset_icon("refresh-cw.svg"))
         self.load_projects_button.setIconSize(QSize(16, 16))
-        self.load_projects_button.clicked.connect(self._load_projects)
+        self.load_projects_button.setToolTip(
+            "Lädt alle in ZERF buchbaren Aufträge neu (kann je nach Anzahl einige Minuten dauern)."
+        )
+        self.load_projects_button.clicked.connect(self._load_or_cancel_projects)
         self.project_filter_edit = QLineEdit()
         self.project_filter_edit.setObjectName("ZerfProjectFilter")
         self.project_filter_edit.setPlaceholderText(
-            "Suchbegriff, z.B. 26381 oder Kundenname (leer = alle)"
+            "Filtern nach Nummer, Bezeichnung oder Kunde"
         )
         self.project_filter_edit.setClearButtonEnabled(True)
         self.project_filter_edit.textChanged.connect(self._apply_project_filter)
-        self.project_filter_edit.returnPressed.connect(self._load_projects)
+        self.only_new_checkbox = QCheckBox("Nur Projekte ohne Vorlage")
+        self.only_new_checkbox.setObjectName("OnlyNewProjectsCheckbox")
+        self.only_new_checkbox.setStyleSheet(_favorite_checkbox_style())
+        self.only_new_checkbox.toggled.connect(
+            lambda _checked: self._apply_project_filter(self.project_filter_edit.text())
+        )
         controls.addWidget(self.load_projects_button)
         controls.addWidget(self.project_filter_edit, stretch=1)
+        controls.addWidget(self.only_new_checkbox)
         layout.addLayout(controls)
         self.projects_progress_bar = create_busy_bar("ProjectsProgressBar")
         layout.addWidget(self.projects_progress_bar)
 
-        self.zerf_table = QTableWidget(0, 3)
+        self.zerf_table = QTableWidget(0, 4)
         self.zerf_table.setObjectName("ZerfProjectsTable")
-        self.zerf_table.setHorizontalHeaderLabels(["Projektnummer", "Bezeichnung", "Status"])
+        self.zerf_table.setHorizontalHeaderLabels(
+            ["Projektnummer", "Bezeichnung", "Kunde", "Status"]
+        )
         self.zerf_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.zerf_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.zerf_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -274,7 +285,9 @@ class TemplateManagerDialog(QDialog):
         zerf_header = self.zerf_table.horizontalHeader()
         zerf_header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         zerf_header.setSectionResizeMode(1, QHeaderView.Stretch)
-        zerf_header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        zerf_header.setSectionResizeMode(2, QHeaderView.Interactive)
+        zerf_header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.zerf_table.setColumnWidth(2, 180)
         self.zerf_table.itemSelectionChanged.connect(self._update_add_button)
         self.zerf_table.itemDoubleClicked.connect(lambda _item: self._add_selected_projects())
         self.zerf_table.setMinimumHeight(150)
@@ -291,10 +304,17 @@ class TemplateManagerDialog(QDialog):
         footer.addWidget(self.add_projects_button)
         layout.addLayout(footer)
 
-        if self._web_configured and self._project_worker_factory is not None:
-            self._set_zerf_status("Noch keine Projekte geladen.")
-        else:
-            self.load_projects_button.setEnabled(False)
+        web_ready = self._web_configured and self._project_worker_factory is not None
+        self.load_projects_button.setEnabled(web_ready)
+        cached = self._catalog_store.load() if self._catalog_store is not None else None
+        if cached is not None and cached.projects:
+            self._show_catalog(cached)
+        elif web_ready:
+            self._set_zerf_status(
+                "Noch keine Projektliste gespeichert. «Projektliste aktualisieren» lädt "
+                "alle buchbaren Aufträge aus ZERF."
+            )
+        if not web_ready and cached is None:
             self.project_filter_edit.setEnabled(False)
             self._set_zerf_status(
                 "Nur mit konfigurierter Webapp-Verbindung verfügbar "
@@ -536,41 +556,70 @@ class TemplateManagerDialog(QDialog):
             for item in self._templates
         }
 
+    def _load_or_cancel_projects(self) -> None:
+        if self._project_worker is not None:
+            self._project_worker.requestInterruption()
+            self.load_projects_button.setEnabled(False)
+            self._set_zerf_status("Wird abgebrochen …")
+            return
+        self._load_projects()
+
     def _load_projects(self) -> None:
         if self._project_worker is not None or self._project_worker_factory is None:
             return
-        self._last_search_text = self.project_filter_edit.text().strip()
-        worker = self._project_worker_factory(self, self._last_search_text)
+        worker = self._project_worker_factory(self)
         if worker is None:
             return
         self._project_worker = worker
-        self.load_projects_button.setEnabled(False)
+        self.load_projects_button.setText("Abbrechen")
         self.projects_progress_bar.setVisible(True)
-        self._set_zerf_status("ZERF-Projekte werden gesucht …")
+        self._set_zerf_status("Projektliste wird aus ZERF geladen …")
+        if hasattr(worker, "progress"):
+            worker.progress.connect(self._set_zerf_status)
         worker.completed.connect(self._projects_loaded)
         worker.failed.connect(self._projects_failed)
         worker.finished.connect(self._project_worker_finished)
         worker.start()
 
-    def _projects_loaded(self, projects: object) -> None:
-        self._remote_projects = [
-            item for item in (projects or []) if isinstance(item, RemoteProject)
-        ]
+    def _projects_loaded(self, result: object) -> None:
+        if isinstance(result, ProjectCatalog):
+            catalog = result
+        else:  # Liste von Projekten (z.B. aus Tests)
+            catalog = ProjectCatalog(
+                loaded_at=datetime.now().isoformat(timespec="seconds"),
+                day=self._projects_day,
+                projects=tuple(item for item in (result or []) if isinstance(item, RemoteProject)),
+            )
+        if not catalog.complete:
+            self._set_zerf_status(
+                f"Abgebrochen – {len(catalog.projects)} Projekte gefunden, Liste nicht "
+                "gespeichert. Die bisherige Liste bleibt.",
+            )
+            if self._catalog is None:
+                self._show_catalog(catalog, update_status=False)
+            return
+        self._show_catalog(catalog)
+
+    def _show_catalog(self, catalog: ProjectCatalog, *, update_status: bool = True) -> None:
+        self._catalog = catalog
+        self._remote_projects = list(catalog.projects)
+        self.project_filter_edit.setEnabled(True)
         self._populate_zerf_table()
-        if self._remote_projects:
-            self._set_zerf_status(
-                f"{len(self._remote_projects)} Projekte geladen. Projekte auswählen "
-                "(Mehrfachauswahl mit Ctrl/Shift) und übernehmen."
-            )
-        elif getattr(self, "_last_search_text", ""):
-            self._set_zerf_status(
-                f"Keine Projekte zu „{self._last_search_text}“ gefunden."
-            )
-        else:
-            self._set_zerf_status(
-                "ZERF liefert ohne Suchbegriff keine Projekte. Gib eine Projektnummer "
-                "oder einen Namen ein und drücke Enter."
-            )
+        if update_status:
+            self._set_zerf_status(self._catalog_status_text())
+
+    def _catalog_status_text(self) -> str:
+        if self._catalog is None:
+            return ""
+        visible = sum(
+            not self.zerf_table.isRowHidden(row) for row in range(self.zerf_table.rowCount())
+        )
+        total = len(self._remote_projects)
+        shown = f"{visible} von {total}" if visible != total else f"{total}"
+        return (
+            f"{shown} Projekte · Stand {self._catalog.loaded_at_text()}. "
+            "Mehrfachauswahl mit Ctrl/Shift."
+        )
 
     def _projects_failed(self, message: str) -> None:
         self._set_zerf_status(f"Laden fehlgeschlagen: {message}", error=True)
@@ -580,19 +629,22 @@ class TemplateManagerDialog(QDialog):
         self._project_worker = None
         if worker is not None:
             worker.deleteLater()
+        self.load_projects_button.setText("Projektliste aktualisieren")
         self.load_projects_button.setEnabled(True)
         self.projects_progress_bar.setVisible(False)
 
     def _populate_zerf_table(self) -> None:
         table = self.zerf_table
+        table.setUpdatesEnabled(False)
         table.setRowCount(len(self._remote_projects))
         for row, project in enumerate(self._remote_projects):
             for column, value in enumerate(
-                [project.number, project_display_name(project) or "—", ""]
+                [project.number, project_display_name(project) or "—", project.customer, ""]
             ):
                 item = QTableWidgetItem(value)
                 item.setData(Qt.UserRole, row)
                 table.setItem(row, column, item)
+        table.setUpdatesEnabled(True)
         self._refresh_zerf_status_column()
         self._apply_project_filter(self.project_filter_edit.text())
 
@@ -601,7 +653,7 @@ class TemplateManagerDialog(QDialog):
             return
         existing = self._template_numbers()
         for row, project in enumerate(self._remote_projects):
-            item = self.zerf_table.item(row, 2)
+            item = self.zerf_table.item(row, 3)
             if item is None:
                 continue
             known = normalize_project_number(project.number).casefold() in existing
@@ -609,13 +661,21 @@ class TemplateManagerDialog(QDialog):
             item.setForeground(QColor("#64748B"))
 
     def _apply_project_filter(self, text: str) -> None:
-        needle = text.strip().casefold()
-        if needle == getattr(self, "_last_search_text", "").casefold():
-            # Ergebnis der ZERF-Suche (kann z.B. über den Kunden gefunden haben).
-            needle = ""
+        if not hasattr(self, "zerf_table"):
+            return
+        needles = text.strip().casefold().split()
+        only_new = self.only_new_checkbox.isChecked()
+        existing = self._template_numbers() if only_new else {}
+        self.zerf_table.setUpdatesEnabled(False)
         for row, project in enumerate(self._remote_projects):
-            haystack = f"{project.number} {project.name}".casefold()
-            self.zerf_table.setRowHidden(row, bool(needle) and needle not in haystack)
+            haystack = f"{project.number} {project.name} {project.customer}".casefold()
+            hidden = any(needle not in haystack for needle in needles)
+            if only_new and normalize_project_number(project.number).casefold() in existing:
+                hidden = True
+            self.zerf_table.setRowHidden(row, hidden)
+        self.zerf_table.setUpdatesEnabled(True)
+        if self._catalog is not None and self._project_worker is None:
+            self._set_zerf_status(self._catalog_status_text())
         self._update_add_button()
 
     def _selected_projects(self) -> list[RemoteProject]:
@@ -678,5 +738,6 @@ class TemplateManagerDialog(QDialog):
 
     def done(self, result: int) -> None:
         if self._project_worker is not None and self._project_worker.isRunning():
-            self._project_worker.wait(5000)
+            self._project_worker.requestInterruption()
+            self._project_worker.wait(15000)
         super().done(result)

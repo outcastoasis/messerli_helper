@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import requests
@@ -365,29 +365,43 @@ class MesserliWebGateway:
         return list(result)
 
     def search_projects(
-        self, day: str, search_text: str = "", *, max_pages: int = 20
+        self,
+        day: str,
+        search_text: str = "",
+        *,
+        max_pages: int = 20,
+        on_page: Callable[[int, int], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> list[RemoteProject]:
         """Aufträge über die ZERF-Auftragssuche lesen (seitenweise, je ca. 30 Treffer).
 
         GetAuftraegeByDatum liefert in der produktiven Installation keine Aufträge;
-        die Suche ist der Weg, den auch der ZERF-Webclient benutzt.
+        die Suche ist der Weg, den auch der ZERF-Webclient benutzt. Ohne Suchbegriff
+        liefert ZERF nur eine kleine Auswahl (zuletzt verwendete Aufträge).
         """
         day = self._validate_day(day)
         found: dict[int, RemoteProject] = {}
+        pages = 0
         for page in range(max_pages):
+            if should_cancel is not None and should_cancel():
+                break
             payload = self._json_request(
                 "GET",
                 "/Zeit/Auftrag/SearchAuftrag",
                 params={"searchString": search_text.strip(), "Datum": day, "pageIndex": page},
             )
+            pages += 1
             found.update({item.recid: item for item in extract_projects(payload)})
+            if on_page is not None:
+                on_page(page + 1, len(found))
             envelope = payload.get("Auftraege") if isinstance(payload, dict) else None
             if not isinstance(envelope, dict) or not envelope.get("HasMorePages"):
                 break
         logger.info(
-            "ZERF SearchAuftrag day=%s search_len=%s results=%s",
+            "ZERF SearchAuftrag day=%s search_len=%s pages=%s results=%s",
             day,
             len(search_text.strip()),
+            pages,
             len(found),
         )
         return sorted(found.values(), key=lambda item: (item.number.casefold(), item.recid))
