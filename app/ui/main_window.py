@@ -463,42 +463,10 @@ class MainWindow(QMainWindow):
         )
         sidebar_layout.addWidget(productivity_group)
 
-        web_group = QGroupBox("Messerli Web")
-        web_layout = QVBoxLayout(web_group)
-        web_layout.setContentsMargins(10, 14, 10, 10)
-        self.web_connection_label = QLabel("Nicht verbunden")
-        self.web_connection_label.setWordWrap(True)
-        self.web_settings_button = QPushButton("Verbindung konfigurieren")
-        self.web_settings_button.clicked.connect(self._open_web_settings)
-        web_actions = QVBoxLayout()
-        self.sync_preview_button = QPushButton("Lokale Einträge übertragen")
-        self.sync_preview_button.setToolTip(
-            "Ergänzt ZERF um fehlende Einträge dieses Tages; vorhandene ZERF-Einträge "
-            "bleiben unverändert."
-        )
-        self.sync_preview_button.clicked.connect(
-            lambda: self._start_sync_preview(execute_after=True)
-        )
-        self.replace_day_button = QPushButton("In Webapp überschreiben")
-        self.replace_day_button.setObjectName("ReplaceDayButton")
-        self.replace_day_button.setToolTip(
-            "Gleicht ZERF für den angezeigten Tag genau an den Helper an: fehlende "
-            "Einträge werden angelegt, abweichende überschrieben, übrige offene "
-            "ZERF-Einträge gelöscht. Vorher wird eine Vorschau angezeigt."
-        )
-        self.replace_day_button.clicked.connect(self._start_replace_preview)
-        web_actions.addWidget(self.sync_preview_button)
-        web_actions.addWidget(self.replace_day_button)
-        web_layout.addWidget(self.web_connection_label)
-        web_layout.addWidget(self.web_settings_button)
-        web_layout.addLayout(web_actions)
-        sidebar_layout.addWidget(web_group)
-
-        controls_group = QGroupBox("Automation")
-        controls_layout = QVBoxLayout(controls_group)
-        controls_layout.setContentsMargins(10, 14, 10, 10)
-        self.status_label = QLabel("bereit")
-        self.status_label.setObjectName("StatusLabel")
+        lunch_group = QGroupBox("Mittagsspesen")
+        self.lunch_expenses_group = lunch_group
+        lunch_layout = QVBoxLayout(lunch_group)
+        lunch_layout.setContentsMargins(10, 14, 10, 10)
         self.lunch_expenses_checkbox = QCheckBox("Inkl. Mittagspesen")
         checked_icon = (
             get_bundle_dir() / "app" / "ui" / "assets" / "checkbox_checked.svg"
@@ -534,17 +502,53 @@ class MainWindow(QMainWindow):
         self.lunch_expenses_checkbox.stateChanged.connect(
             self._lunch_expenses_checkbox_changed
         )
+        lunch_layout.addWidget(self.lunch_expenses_checkbox)
+        sidebar_layout.addWidget(lunch_group)
+
+        web_group = QGroupBox("Messerli Web")
+        web_layout = QVBoxLayout(web_group)
+        web_layout.setContentsMargins(10, 14, 10, 10)
+        self.web_connection_label = QLabel("Nicht verbunden")
+        self.web_connection_label.setWordWrap(True)
+        self.web_settings_button = QPushButton("Verbindung konfigurieren")
+        self.web_settings_button.clicked.connect(self._open_web_settings)
+        web_actions = QVBoxLayout()
+        self.sync_preview_button = QPushButton("Lokale Einträge übertragen")
+        self.sync_preview_button.setToolTip(
+            "Ergänzt ZERF um fehlende Einträge dieses Tages; vorhandene ZERF-Einträge "
+            "bleiben unverändert."
+        )
+        self.sync_preview_button.clicked.connect(
+            lambda: self._start_sync_preview(execute_after=True)
+        )
+        self.replace_day_button = QPushButton("In Webapp überschreiben")
+        self.replace_day_button.setObjectName("PrimaryButton")
+        self.replace_day_button.setCursor(Qt.PointingHandCursor)
+        self.replace_day_button.setToolTip(
+            "Gleicht ZERF für den angezeigten Tag genau an den Helper an: fehlende "
+            "Einträge werden angelegt, abweichende überschrieben, übrige offene "
+            "ZERF-Einträge gelöscht. Vorher wird eine Vorschau angezeigt."
+        )
+        self.replace_day_button.clicked.connect(self._start_replace_preview)
+        web_actions.addWidget(self.sync_preview_button)
+        web_actions.addWidget(self.replace_day_button)
+        web_layout.addWidget(self.web_connection_label)
+        web_layout.addWidget(self.web_settings_button)
+        web_layout.addLayout(web_actions)
+        sidebar_layout.addWidget(web_group)
+
+        controls_group = QGroupBox("Windows Eingabe")
+        self.controls_group = controls_group
+        controls_layout = QVBoxLayout(controls_group)
+        controls_layout.setContentsMargins(10, 14, 10, 10)
+        self.status_label = QLabel("bereit")
+        self.status_label.setObjectName("StatusLabel")
         self.fill_button = QPushButton("Ausfüllen in Messerli")
         self.fill_button.setObjectName("PrimaryButton")
         self.fill_button.setCursor(Qt.PointingHandCursor)
         self.fill_button.clicked.connect(self._prepare_fill)
-        fill_options_layout = QHBoxLayout()
-        fill_options_layout.setContentsMargins(0, 0, 0, 0)
-        fill_options_layout.setSpacing(10)
-        fill_options_layout.addWidget(self.lunch_expenses_checkbox)
-        fill_options_layout.addWidget(self.fill_button, stretch=1)
         controls_layout.addWidget(self.status_label)
-        controls_layout.addLayout(fill_options_layout)
+        controls_layout.addWidget(self.fill_button)
         sidebar_layout.addWidget(controls_group)
         sidebar_layout.addStretch()
 
@@ -742,6 +746,11 @@ class MainWindow(QMainWindow):
             QPushButton#PrimaryButton:hover {
                 background: #BAE6FD;
                 border-color: #0284C7;
+            }
+            QPushButton#PrimaryButton:disabled {
+                background: #E2E8F0;
+                color: #94A3B8;
+                border-color: #CBD5E1;
             }
             QPushButton:disabled {
                 background: #E2E8F0;
@@ -1094,7 +1103,9 @@ class MainWindow(QMainWindow):
         )
         web_ready = bool(self.blocks) and not blocking_issues and no_web_worker
         self.sync_preview_button.setEnabled(web_ready)
-        self.replace_day_button.setEnabled(web_ready)
+        # Überschreiben ist auch für einen leeren Tag möglich (ZERF-Tag leeren);
+        # die Bestätigung listet jede Löschung einzeln auf.
+        self.replace_day_button.setEnabled(not blocking_issues and no_web_worker)
         self.web_settings_button.setEnabled(no_web_worker)
 
     def _open_web_settings(self) -> None:
@@ -1258,8 +1269,6 @@ class MainWindow(QMainWindow):
                 "\n".join(issue.message for issue in issues),
             )
             return
-        if not self.blocks:
-            return
         connection = self._web_connection_or_warn()
         if connection is None:
             return
@@ -1421,12 +1430,16 @@ class MainWindow(QMainWindow):
         dialog.templates_changed.connect(self._templates_updated)
         dialog.exec()
 
-    def _create_project_load_worker(self, parent) -> ProjectLoadWorker | None:
+    def _create_project_load_worker(
+        self, parent, search_text: str = ""
+    ) -> ProjectLoadWorker | None:
         connection = self._web_connection_or_warn()
         if connection is None:
             return None
         config, username, password = connection
-        return ProjectLoadWorker(config, username, password, self.current_date, parent)
+        return ProjectLoadWorker(
+            config, username, password, self.current_date, parent, search_text
+        )
 
     def _lunch_expenses_checkbox_changed(self, _state: int) -> None:
         if self._updating_lunch_expenses_checkbox:

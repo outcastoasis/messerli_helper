@@ -273,7 +273,7 @@ def test_template_manager_toggles_visibility_and_adds_zerf_projects() -> None:
     dialog = TemplateManagerDialog(
         templates,
         web_configured=True,
-        project_worker_factory=lambda parent: None,
+        project_worker_factory=lambda parent, text: None,
         projects_day="2026-09-07",
     )
     dialog.templates_changed.connect(changes.append)

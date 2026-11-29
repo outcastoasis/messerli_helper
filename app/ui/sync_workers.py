@@ -229,7 +229,7 @@ class ReplaceExecuteWorker(QThread):
 
 
 class ProjectLoadWorker(QThread):
-    """Lädt die in ZERF für einen Tag buchbaren Aufträge (nur lesend)."""
+    """Sucht die in ZERF an einem Tag buchbaren Aufträge (nur lesend)."""
 
     completed = Signal(object)
     failed = Signal(str)
@@ -241,19 +241,34 @@ class ProjectLoadWorker(QThread):
         password: str,
         day: str,
         parent=None,
+        search_text: str = "",
     ) -> None:
         super().__init__(parent)
         self.config = config
         self.username = username
         self.password = password
         self.day = day
+        self.search_text = search_text
 
     def run(self) -> None:
         try:
             with MesserliWebGateway(self.config) as gateway:
                 gateway.login(self.username, self.password)
-                projects = gateway.get_projects(self.day)
-            self.completed.emit(projects)
+                projects = {
+                    item.recid: item
+                    for item in gateway.search_projects(self.day, self.search_text)
+                }
+                if not self.search_text.strip():
+                    # Ergänzend die Aufträge aus dem Tageskontext, falls vorhanden.
+                    try:
+                        projects.update(
+                            {item.recid: item for item in gateway.get_projects(self.day)}
+                        )
+                    except Exception:
+                        pass
+            self.completed.emit(
+                sorted(projects.values(), key=lambda item: (item.number.casefold(), item.recid))
+            )
         except Exception as exc:
             self.failed.emit(str(exc))
         finally:

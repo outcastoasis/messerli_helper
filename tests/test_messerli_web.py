@@ -450,6 +450,52 @@ def test_project_search_requires_exactly_one_match_and_caches_failures(
     assert calls.count("/Zeit/Auftrag/SearchAuftrag") == 1
 
 
+def test_search_projects_reads_all_pages_of_real_search_envelope(monkeypatch) -> None:
+    gateway = MesserliWebGateway(
+        MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)
+    )
+    pages = [
+        {
+            "Auftraege": {
+                "Items": [
+                    {"Recid": 8146, "Name": "24327.088: Lueg Sursee | Service", "Kunde": "", "IsAvailable": True}
+                ],
+                "PageSize": 30,
+                "PageIndex": 0,
+                "Count": 2,
+                "HasMorePages": True,
+            },
+            "AdressenTyp": "Zustell/Versandadresse",
+        },
+        {
+            "Auftraege": {
+                "Items": [{"Recid": 2728, "Name": "0.31: RTS - Büro", "IsAvailable": True}],
+                "PageSize": 30,
+                "PageIndex": 1,
+                "Count": 2,
+                "HasMorePages": False,
+            },
+        },
+    ]
+    requested_pages = []
+
+    def read(method, path, **kwargs):
+        assert path == "/Zeit/Auftrag/SearchAuftrag"
+        assert kwargs["params"]["searchString"] == "lueg"
+        requested_pages.append(kwargs["params"]["pageIndex"])
+        return pages[kwargs["params"]["pageIndex"]]
+
+    monkeypatch.setattr(gateway, "_json_request", read)
+
+    projects = gateway.search_projects("2026-11-09", " lueg ")
+
+    assert requested_pages == [0, 1]
+    assert [(item.number, item.name) for item in projects] == [
+        ("0.31", "RTS - Büro"),
+        ("24327.088", "Lueg Sursee | Service"),
+    ]
+
+
 def test_gateway_caches_general_and_project_cost_types(monkeypatch) -> None:
     gateway = MesserliWebGateway(
         MesserliWebConfig("https://zerf.example.test", CERTIFICATE_MODE_STRICT)

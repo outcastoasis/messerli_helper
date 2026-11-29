@@ -100,7 +100,7 @@ class TemplateManagerDialog(QDialog):
         templates: list[ProjectTemplate],
         *,
         web_configured: bool,
-        project_worker_factory: Callable[[QWidget], QThread | None] | None,
+        project_worker_factory: Callable[[QWidget, str], QThread | None] | None,
         projects_day: str,
         parent: QWidget | None = None,
         selected_template_id: str = "",
@@ -236,8 +236,9 @@ class TemplateManagerDialog(QDialog):
             day_text = self._projects_day
         layout.addWidget(
             self._caption(
-                f"Lädt die am {day_text} buchbaren Aufträge. Erst mit "
-                "„Als Projektvorlage hinzufügen“ werden die ausgewählten Projekte übernommen."
+                f"Sucht die am {day_text} buchbaren Aufträge in ZERF (Suchbegriff optional, "
+                "Enter startet die Suche). Erst mit „Als Projektvorlage hinzufügen“ werden "
+                "die ausgewählten Projekte übernommen."
             )
         )
 
@@ -250,9 +251,12 @@ class TemplateManagerDialog(QDialog):
         self.load_projects_button.clicked.connect(self._load_projects)
         self.project_filter_edit = QLineEdit()
         self.project_filter_edit.setObjectName("ZerfProjectFilter")
-        self.project_filter_edit.setPlaceholderText("Projekte filtern (Nummer oder Bezeichnung)")
+        self.project_filter_edit.setPlaceholderText(
+            "Suchbegriff, z.B. 26381 oder Kundenname (leer = alle)"
+        )
         self.project_filter_edit.setClearButtonEnabled(True)
         self.project_filter_edit.textChanged.connect(self._apply_project_filter)
+        self.project_filter_edit.returnPressed.connect(self._load_projects)
         controls.addWidget(self.load_projects_button)
         controls.addWidget(self.project_filter_edit, stretch=1)
         layout.addLayout(controls)
@@ -533,12 +537,13 @@ class TemplateManagerDialog(QDialog):
     def _load_projects(self) -> None:
         if self._project_worker is not None or self._project_worker_factory is None:
             return
-        worker = self._project_worker_factory(self)
+        self._last_search_text = self.project_filter_edit.text().strip()
+        worker = self._project_worker_factory(self, self._last_search_text)
         if worker is None:
             return
         self._project_worker = worker
         self.load_projects_button.setEnabled(False)
-        self._set_zerf_status("ZERF-Projekte werden geladen …")
+        self._set_zerf_status("ZERF-Projekte werden gesucht …")
         worker.completed.connect(self._projects_loaded)
         worker.failed.connect(self._projects_failed)
         worker.finished.connect(self._project_worker_finished)
@@ -554,8 +559,15 @@ class TemplateManagerDialog(QDialog):
                 f"{len(self._remote_projects)} Projekte geladen. Projekte auswählen "
                 "(Mehrfachauswahl mit Ctrl/Shift) und übernehmen."
             )
+        elif getattr(self, "_last_search_text", ""):
+            self._set_zerf_status(
+                f"Keine Projekte zu „{self._last_search_text}“ gefunden."
+            )
         else:
-            self._set_zerf_status("ZERF lieferte für diesen Tag keine Projekte.")
+            self._set_zerf_status(
+                "ZERF liefert ohne Suchbegriff keine Projekte. Gib eine Projektnummer "
+                "oder einen Namen ein und drücke Enter."
+            )
 
     def _projects_failed(self, message: str) -> None:
         self._set_zerf_status(f"Laden fehlgeschlagen: {message}", error=True)
@@ -594,6 +606,9 @@ class TemplateManagerDialog(QDialog):
 
     def _apply_project_filter(self, text: str) -> None:
         needle = text.strip().casefold()
+        if needle == getattr(self, "_last_search_text", "").casefold():
+            # Ergebnis der ZERF-Suche (kann z.B. über den Kunden gefunden haben).
+            needle = ""
         for row, project in enumerate(self._remote_projects):
             haystack = f"{project.number} {project.name}".casefold()
             self.zerf_table.setRowHidden(row, bool(needle) and needle not in haystack)

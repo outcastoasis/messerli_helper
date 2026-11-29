@@ -260,9 +260,14 @@ def _delete_guards_complete(payload: dict[str, Any]) -> bool:
         or isinstance(locked, str)
         and locked.strip().casefold() in {"0", "1", "true", "false", "yes", "no", "ja", "nein"}
     )
+    # Die produktive ZERF-Installation liefert ReadOnlyMessage bei offenen
+    # Einträgen gar nicht. Fehlend/null heisst daher "kein Schreibschutz";
+    # ein vorhandener Wert muss aber Text sein. Revision, Status und Sperre
+    # bleiben Pflicht.
+    valid_read_only = read_only is None or isinstance(read_only, str)
     return bool(
         valid_revision and isinstance(status, str) and status.strip()
-        and valid_lock and isinstance(read_only, str)
+        and valid_lock and valid_read_only
     )
 
 

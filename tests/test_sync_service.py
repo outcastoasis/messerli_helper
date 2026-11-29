@@ -517,8 +517,15 @@ def test_all_rts_codes_are_resolved_from_server_keys(tmp_path) -> None:
     }
 
 
-@pytest.mark.parametrize("field", ["RevisionCount", "Status", "Gesperrt", "ReadOnlyMessage"])
-@pytest.mark.parametrize("bad_value", ["missing", None, "invalid"])
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        (field, bad_value)
+        for field in ("RevisionCount", "Status", "Gesperrt")
+        for bad_value in ("missing", None, "invalid")
+    ]
+    + [("ReadOnlyMessage", "invalid")],
+)
 def test_delete_missing_or_invalid_guards_never_writes(tmp_path, field, bad_value):
     payload = {
         "Recid": 101, "Datum": "2026-09-07", "Von": "08.00", "Bis": "09.00",
@@ -537,6 +544,37 @@ def test_delete_missing_or_invalid_guards_never_writes(tmp_path, field, bad_valu
     assert gateway.deleted_ids == []
     assert not result.items[0].success
     assert "Schutzfelder" in result.items[0].message
+
+
+def test_real_getzeit_detail_without_read_only_message_is_deletable(tmp_path):
+    # Struktur wie die produktive GetZeit-Antwort (ohne ReadOnlyMessage).
+    entry = map_time_entry({
+        "Recid": 1387531, "RevisionCount": 1, "Auftrag_Recid": 77,
+        "Auftrag_Name": "12345: Test", "Kostenart_Key": "1_168",
+        "Kostenart_Name": "30.02 : RTS | Projektleitung", "Von": "20.50", "Bis": "21.75",
+        "Datum": "/Date(1794178800000+0100)/", "Bemerkungen": "Projektleitung",
+        "ZerfStatus": "STATUS_OFFEN", "Gesperrt": False,
+    }, "2026-11-09")
+    assert entry.delete_guards_complete
+    gateway = FakeGateway([entry])
+    result = SyncService(gateway, SyncStateService(tmp_path)).delete_selected(
+        entry.date, (entry,), {1387531}
+    )
+    assert result.items[0].success
+    assert gateway.deleted_ids == [1387531]
+
+
+def test_locked_entry_without_read_only_message_is_never_deleted(tmp_path):
+    entry = map_time_entry({
+        "Recid": 9, "RevisionCount": 1, "Von": "08.00", "Bis": "09.00",
+        "Datum": "2026-11-09", "ZerfStatus": "STATUS_OFFEN", "Gesperrt": True,
+    }, "2026-11-09")
+    gateway = FakeGateway([entry])
+    result = SyncService(gateway, SyncStateService(tmp_path)).delete_selected(
+        entry.date, (entry,), {9}
+    )
+    assert not result.items[0].success
+    assert gateway.deleted_ids == []
 
 
 def test_delete_fresh_detail_must_still_have_complete_guards(tmp_path):

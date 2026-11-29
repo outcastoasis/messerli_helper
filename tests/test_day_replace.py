@@ -213,6 +213,24 @@ def test_replace_day_with_nothing_to_do_cannot_execute(tmp_path) -> None:
     assert not preview.can_execute
 
 
+def test_empty_helper_day_deletes_all_open_zerf_entries_but_keeps_locked(tmp_path) -> None:
+    gateway = FakeGateway(
+        [
+            remote(201, "08:00", "09:00", "Offen"),
+            remote(202, "12:00", "13:00", "Mittag", code="P", project=False),
+            remote(204, "06:00", "07:00", "Gesperrt", locked=True),
+        ]
+    )
+    service = make_service(gateway, tmp_path)
+
+    preview = service.preview(DAY, [])
+    result = service.execute(preview, [])
+
+    assert result.verified, result
+    assert sorted(gateway.deleted_ids) == [201, 202]
+    assert [entry.remote_id for entry in gateway.get_day(DAY)] == [204]
+
+
 def test_existing_break_with_other_comment_counts_as_present(tmp_path) -> None:
     gateway = FakeGateway(
         [remote(210, "12:00", "12:30", "Mittag", code="P", project=False)]

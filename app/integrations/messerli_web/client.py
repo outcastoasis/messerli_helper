@@ -349,6 +349,34 @@ class MesserliWebGateway:
         self._projects_cache[day] = result
         return list(result)
 
+    def search_projects(
+        self, day: str, search_text: str = "", *, max_pages: int = 20
+    ) -> list[RemoteProject]:
+        """Aufträge über die ZERF-Auftragssuche lesen (seitenweise, je ca. 30 Treffer).
+
+        GetAuftraegeByDatum liefert in der produktiven Installation keine Aufträge;
+        die Suche ist der Weg, den auch der ZERF-Webclient benutzt.
+        """
+        day = self._validate_day(day)
+        found: dict[int, RemoteProject] = {}
+        for page in range(max_pages):
+            payload = self._json_request(
+                "GET",
+                "/Zeit/Auftrag/SearchAuftrag",
+                params={"searchString": search_text.strip(), "Datum": day, "pageIndex": page},
+            )
+            found.update({item.recid: item for item in extract_projects(payload)})
+            envelope = payload.get("Auftraege") if isinstance(payload, dict) else None
+            if not isinstance(envelope, dict) or not envelope.get("HasMorePages"):
+                break
+        logger.info(
+            "ZERF SearchAuftrag day=%s search_len=%s results=%s",
+            day,
+            len(search_text.strip()),
+            len(found),
+        )
+        return sorted(found.values(), key=lambda item: (item.number.casefold(), item.recid))
+
     def resolve_project(self, day: str, project_number: str) -> RemoteProject:
         day = self._validate_day(day)
         normalized = normalize_project_number(project_number).casefold()

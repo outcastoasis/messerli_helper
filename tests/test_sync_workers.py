@@ -47,7 +47,11 @@ class FakeGateway:
         return RemoteDayContext(day, time_input_format=2, duration_input_format=2)
 
     def get_projects(self, day):
-        return [RemoteProject(7, "25344", "25344: Neubau"), RemoteProject(8, "0.31", "Büro")]
+        return [RemoteProject(8, "0.31", "Büro")]
+
+    def search_projects(self, day, search_text=""):
+        self.searches = getattr(self, "searches", []) + [search_text]
+        return [RemoteProject(7, "25344", "25344: Neubau")]
 
     def get_time_entry(self, remote_id):
         entry = next(item for item in self.entries if item.remote_id == remote_id)
@@ -109,6 +113,15 @@ def test_project_load_worker_returns_zerf_projects(monkeypatch) -> None:
 
     worker.run()
 
-    assert [project.number for project in completed[0]] == ["25344", "0.31"]
+    assert [project.number for project in completed[0]] == ["0.31", "25344"]
     assert gateway.logins == ["tester"]
     assert worker.password == ""
+
+    searched = []
+    worker = ProjectLoadWorker(
+        CONFIG, "tester", "secret", "2026-09-02", search_text="Neubau"
+    )
+    worker.completed.connect(searched.append)
+    worker.run()
+    assert [project.number for project in searched[0]] == ["25344"]
+    assert gateway.searches[-1] == "Neubau"
