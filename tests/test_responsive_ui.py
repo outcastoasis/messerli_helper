@@ -1,5 +1,12 @@
 from PySide6.QtCore import QDate, QPoint, Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QMessageBox,
+    QPushButton,
+    QToolButton,
+)
 
 from app.constants import (
     BLOCK_TYPE_BREAK,
@@ -16,6 +23,19 @@ from app.ui.block_editor import BlockEditorDialog
 from app.ui.main_window import MainWindow
 from app.ui.responsive import target_window_height
 from app.ui.timeline_widget import DayTimelineWidget
+from app.integrations.messerli_web.models import RemoteCostType
+from app.integrations.messerli_web.models import RemoteDayContext, RemoteTimeEntry
+from app.integrations.messerli_web.models import RemoteProject
+from app.models.sync import (
+    DayInspectionResult,
+    DesiredTimeEntry,
+    SyncAction,
+    SyncPlan,
+)
+from app.services.day_replace_service import ReplacePreview
+from app.ui.replace_dialog import ReplaceConfirmationDialog
+from app.ui.sync_preview_dialog import SyncPreviewDialog
+from app.ui.template_manager_dialog import TemplateManagerDialog
 
 
 def test_block_editor_height_adapts_to_available_display() -> None:
@@ -23,6 +43,145 @@ def test_block_editor_height_adapts_to_available_display() -> None:
     assert target_window_height(740, 360, 720) == 684
     assert target_window_height(500, 360, 720) == 500
     assert target_window_height(740, 360, 480) == 448
+
+
+def test_block_editor_accepts_dynamic_server_cost_type() -> None:
+    QApplication.instance() or QApplication([])
+    dynamic = RemoteCostType(
+        "server-only-key", "83", "83 : Interne Sonderleistung", True
+    )
+    dialog = BlockEditorDialog(
+        TimeBlock(
+            date="2026-09-07",
+            start_time="08:00",
+            end_time="09:00",
+            project_number="25344",
+        ),
+        [],
+        AppPreferences(),
+        is_new=True,
+        remote_cost_types=[dynamic],
+    )
+    dialog._select_remark(dynamic.name)
+    dialog.comment_edit.setText("Sonderfall")
+    block = dialog._build_block()
+    assert block.cost_type_code == "83"
+    assert block.comment == "Sonderfall"
+
+
+def test_additional_zerf_cost_types_are_collapsed_by_default() -> None:
+    app = QApplication.instance() or QApplication([])
+    dynamic = RemoteCostType(
+        "server-only-key", "83", "83 : Interne Sonderleistung", True
+    )
+    dialog = BlockEditorDialog(
+        TimeBlock(
+            date="2026-09-07",
+            start_time="08:00",
+            end_time="09:00",
+            project_number="25344",
+        ),
+        [],
+        AppPreferences(),
+        is_new=True,
+        remote_cost_types=[dynamic],
+    )
+    dialog.show()
+    app.processEvents()
+
+    assert dialog.dynamic_cost_types_toggle is not None
+    assert dialog.dynamic_cost_types_widget is not None
+    assert not dialog.dynamic_cost_types_toggle.isChecked()
+    assert not dialog.dynamic_cost_types_widget.isVisible()
+
+    dialog.dynamic_cost_types_toggle.click()
+    app.processEvents()
+    assert dialog.dynamic_cost_types_widget.isVisible()
+    dialog.close()
+
+
+def test_read_only_zerf_inspection_displays_remote_rows_without_execute_button() -> None:
+    QApplication.instance() or QApplication([])
+    remote = RemoteTimeEntry(
+        remote_id=31,
+        revision=4,
+        date="2026-09-02",
+        start_time="08:00",
+        end_time="09:00",
+        project_recid=7,
+        project_number="0.31",
+        cost_type_key="server-key",
+        cost_type_code="30.07",
+        comment="IBN",
+        status="STATUS_OFFEN",
+        project_name="RTS - Büro",
+        cost_type_name="30.07 : RTS | Ing. IBN",
+    )
+    plan = SyncPlan("2026-09-02", (), "plan-id")
+    inspection = DayInspectionResult(
+        "2026-09-02", (remote,), RemoteDayContext("2026-09-02"), plan
+    )
+    dialog = SyncPreviewDialog(inspection, allow_execute=False)
+    assert dialog.windowTitle().startswith("Lokale Einträge übertragen")
+    assert dialog.remote_table.rowCount() == 1
+    assert dialog.remote_table.item(0, 2).text() == "0.31: RTS - Büro"
+    assert dialog.remote_table.item(0, 3).text() == "30.07 : RTS | Ing. IBN"
+    assert dialog.execute_button is None
+
+
+def _replace_preview(actions, deletes=(), kept=(), remote=()) -> ReplacePreview:
+    plan = SyncPlan("2026-09-02", tuple(actions), "plan-id", (), 2, 2)
+    inspection = DayInspectionResult(
+        "2026-09-02", tuple(remote), RemoteDayContext("2026-09-02"), plan
+    )
+    return ReplacePreview(inspection, tuple(deletes), tuple(kept), "hash")
+
+
+def _desired(block_id, start, end, comment="Programmierung") -> DesiredTimeEntry:
+    return DesiredTimeEntry(block_id, "2026-09-02", start, end, 7, "12345", "k", "30.06", comment)
+
+
+def test_replace_dialog_lists_every_change_and_allows_confirmation() -> None:
+    QApplication.instance() or QApplication([])
+    old = RemoteTimeEntry(51, 2, "2026-09-02", "09:00", "10:00", 7, "12345", comment="Alt")
+    extra = RemoteTimeEntry(52, 1, "2026-09-02", "15:00", "16:00", 7, "99999", comment="Fremd")
+    preview = _replace_preview(
+        [
+            SyncAction("already_present", "a", "", 50, 1, _desired("a", "08:00", "09:00")),
+            SyncAction("update", "b", "", 51, 2, _desired("b", "09:00", "10:00", "Neu")),
+            SyncAction("create", "c", "", desired=_desired("c", "13:00", "14:00")),
+        ],
+        deletes=[extra],
+        remote=[old, extra],
+    )
+
+    dialog = ReplaceConfirmationDialog(preview)
+
+    actions = [dialog.table.item(row, 0).text() for row in range(dialog.table.rowCount())]
+    assert actions == ["Bleibt", "Wird überschrieben", "Wird angelegt", "Wird gelöscht"]
+    assert dialog.table.item(1, 5).text().startswith("vorher:")
+    assert dialog.confirm_button.text() == "In Webapp überschreiben"
+    assert dialog.confirm_button.isEnabled()
+    assert "1 löschen" in dialog.summary_label.text()
+
+
+def test_replace_dialog_blocks_confirmation_on_conflicts() -> None:
+    QApplication.instance() or QApplication([])
+    preview = _replace_preview(
+        [
+            SyncAction(
+                "conflict",
+                "a",
+                "Auftrag '777' ist in ZERF nicht gefunden.",
+                desired=_desired("a", "08:00", "09:00"),
+            )
+        ]
+    )
+
+    dialog = ReplaceConfirmationDialog(preview)
+
+    assert not dialog.confirm_button.isEnabled()
+    assert "nicht gefunden" in dialog.notice_label.text()
 
 
 def test_fill_target_instructions_describe_automatic_and_manual_start() -> None:
@@ -40,12 +199,160 @@ def test_today_button_is_disabled_only_for_current_date(tmp_path) -> None:
     window = MainWindow(DayService(JsonStorage(tmp_path)))
 
     assert not window.today_button.isEnabled()
+    assert window.sync_preview_button.text() == "Lokale Einträge übertragen"
+    assert window.replace_day_button.text() == "In Webapp überschreiben"
+    removed_texts = {
+        "ZERF-Tag prüfen",
+        "Ausgewählte ZERF-Einträge löschen",
+        "Freigegebene Tage jetzt sicher abgleichen",
+        "Alle ZERF-Einträge des Tages löschen",
+    }
+    assert all(
+        button.text() not in removed_texts
+        for button in window.findChildren(QPushButton)
+    )
+    assert not any(
+        "Hintergrund" in checkbox.text() for checkbox in window.findChildren(QCheckBox)
+    )
+    assert not hasattr(window, "background_sync_status_label")
+    assert window.update_button.text() == "Nach Updates suchen"
+    assert "lokalem Installer" in window.update_button.toolTip()
+    assert not window.update_button.isEnabled()
 
     window.date_edit.setDate(QDate.currentDate().addDays(-1))
     assert window.today_button.isEnabled()
 
     window.date_edit.setDate(QDate.currentDate())
     assert not window.today_button.isEnabled()
+    window.close()
+
+
+def test_web_progress_bar_is_thin_and_only_visible_while_busy(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(DayService(JsonStorage(tmp_path)))
+    window.show()
+    app.processEvents()
+
+    bar = window.web_progress_bar
+    assert bar.height() <= 6
+    assert not bar.isVisible()
+    window._set_sync_busy(True, "ZERF-Tag wird gelesen …")
+    assert bar.isVisible()
+    assert window.web_connection_label.text() == "ZERF-Tag wird gelesen …"
+    window._set_sync_busy(False, "bereit")
+    assert not bar.isVisible()
+    window.close()
+
+
+def test_sidebar_has_template_manager_icon_and_no_inline_form(tmp_path) -> None:
+    QApplication.instance() or QApplication([])
+    storage = JsonStorage(tmp_path)
+    storage.save_templates(
+        [
+            ProjectTemplate(id="v", project_number="25344", display_name="Sichtbar"),
+            ProjectTemplate(
+                id="h", project_number="99999", display_name="Versteckt", is_visible=False
+            ),
+        ]
+    )
+    window = MainWindow(DayService(storage))
+
+    assert window.templates_widget.manage_button.toolTip() == "Projektvorlagen verwalten"
+    assert not hasattr(window.templates_widget, "form_group")
+    assert window.templates_widget.list_widget.count() == 1
+    assert len(window.templates) == 2
+    window.close()
+
+
+def test_block_editor_offers_only_visible_templates() -> None:
+    QApplication.instance() or QApplication([])
+    templates = [
+        ProjectTemplate(id="v", project_number="25344", is_favorite=True),
+        ProjectTemplate(id="h", project_number="99999", is_favorite=True, is_visible=False),
+    ]
+    dialog = BlockEditorDialog(
+        TimeBlock(date="2026-09-07", start_time="08:00", end_time="09:00"),
+        templates,
+        AppPreferences(),
+        is_new=True,
+    )
+
+    offered = [dialog.project_combo.itemText(i) for i in range(dialog.project_combo.count())]
+    assert "25344" in offered
+    assert "99999" not in offered
+    assert [item.id for item in dialog._favorite_templates()] == ["v"]
+
+
+def test_template_manager_toggles_visibility_and_adds_zerf_projects() -> None:
+    QApplication.instance() or QApplication([])
+    templates = [ProjectTemplate(id="v", project_number="25344", display_name="Alt")]
+    changes = []
+    dialog = TemplateManagerDialog(
+        templates,
+        web_configured=True,
+        project_worker_factory=lambda parent: None,
+        projects_day="2026-09-07",
+    )
+    dialog.templates_changed.connect(changes.append)
+
+    assert dialog.templates_table.rowCount() == 1
+    eye = dialog.templates_table.cellWidget(0, 0).findChild(QToolButton)
+    eye.click()
+    assert changes[-1][0].is_visible is False
+
+    dialog._projects_loaded(
+        [RemoteProject(7, "25344", "25344: Neubau Halle"), RemoteProject(8, "26001", "Umbau")]
+    )
+    assert dialog.zerf_table.rowCount() == 2
+    assert dialog.zerf_table.item(0, 3).text() == "bereits Vorlage"
+    assert not dialog.add_projects_button.isEnabled()
+
+    dialog.zerf_table.selectAll()
+    dialog.add_projects_button.click()
+
+    saved = {item.project_number: item for item in changes[-1]}
+    assert set(saved) == {"25344", "26001"}
+    assert saved["26001"].display_name == "Umbau"
+    assert saved["26001"].is_visible is True
+    assert saved["25344"].display_name == "Neubau Halle"
+    assert saved["25344"].is_visible is False
+
+
+def test_template_manager_zerf_section_disabled_without_connection() -> None:
+    QApplication.instance() or QApplication([])
+    dialog = TemplateManagerDialog(
+        [], web_configured=False, project_worker_factory=None, projects_day="2026-09-07"
+    )
+
+    assert not dialog.load_projects_button.isEnabled()
+    assert "Webapp-Verbindung" in dialog.zerf_status_label.text()
+
+
+def test_main_window_cannot_close_during_zerf_write(tmp_path, monkeypatch) -> None:
+    QApplication.instance() or QApplication([])
+    window = MainWindow(DayService(JsonStorage(tmp_path)))
+
+    class RunningWrite:
+        is_write_operation = True
+
+        @staticmethod
+        def isRunning() -> bool:
+            return True
+
+    messages = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda *args: messages.append(args[-1]),
+    )
+    window.sync_worker = RunningWrite()
+    event = QCloseEvent()
+
+    window.closeEvent(event)
+
+    assert not event.isAccepted()
+    assert "Schreiboperation läuft" in messages[0]
+    window.sync_worker = None
     window.close()
 
 
@@ -393,6 +700,67 @@ def test_pause_form_keeps_project_time_grid_and_uses_large_reason_buttons() -> N
     assert dialog.height() >= 500
     assert dialog.content_scroll.verticalScrollBar().maximum() == 0
     assert dialog.save_button.isVisible()
+    assert app is not None
+    dialog.close()
+
+
+def test_pause_and_compensation_prefill_comment_but_keep_it_editable() -> None:
+    app = QApplication.instance() or QApplication([])
+    dialog = BlockEditorDialog(
+        TimeBlock(
+            date="2026-09-11",
+            start_time="12:00",
+            end_time="13:00",
+            project_number="25344",
+            remark="Ing. Detailplanung",
+        ),
+        [],
+        AppPreferences(),
+        is_new=True,
+    )
+
+    dialog._set_block_type(BLOCK_TYPE_BREAK)
+    assert dialog._remark_buttons["Mittag"].isChecked()
+    assert dialog.comment_edit.text() == "Mittag"
+
+    dialog._remark_buttons["Pause"].click()
+    assert dialog.comment_edit.text() == "Pause"
+
+    dialog.comment_edit.setText("Kurze Kaffeepause")
+    pause = dialog._build_block()
+    assert pause.remark == "Pause"
+    assert pause.comment == "Kurze Kaffeepause"
+
+    dialog._set_block_type(BLOCK_TYPE_COMPENSATION)
+    assert dialog._remark_buttons["Kompensation"].isChecked()
+    assert dialog.comment_edit.text() == "Kompensation"
+
+    dialog.comment_edit.setText("Individuelle Kompensation")
+    compensation = dialog._build_block()
+    assert compensation.remark == "Kompensation"
+    assert compensation.comment == "Individuelle Kompensation"
+    assert app is not None
+    dialog.close()
+
+
+def test_existing_custom_pause_comment_is_preserved_when_editor_opens() -> None:
+    app = QApplication.instance() or QApplication([])
+    dialog = BlockEditorDialog(
+        TimeBlock(
+            date="2026-09-11",
+            start_time="12:00",
+            end_time="13:00",
+            block_type=BLOCK_TYPE_BREAK,
+            remark="Mittag",
+            comment="Mittag mit Kunde",
+        ),
+        [],
+        AppPreferences(),
+        is_new=False,
+    )
+
+    assert dialog._remark_buttons["Mittag"].isChecked()
+    assert dialog.comment_edit.text() == "Mittag mit Kunde"
     assert app is not None
     dialog.close()
 

@@ -54,6 +54,24 @@ def format_messerli_time(time_text: str) -> str:
     return f"{hour:02d}.{MESSERLI_MINUTE_SUFFIX[minute]}"
 
 
+def parse_messerli_time(value: str) -> str:
+    """Convert ZERF percent-minute time (for example 08.25) to HH:MM."""
+    match = re.fullmatch(r"(?P<hour>\d{1,2})\.(?P<suffix>\d{2})", value.strip())
+    if not match:
+        raise ValueError(f"Unbekanntes ZERF-Zeitformat: {value!r}")
+    hour = int(match.group("hour"))
+    suffix = match.group("suffix")
+    suffix_to_minute = {text: minute for minute, text in MESSERLI_MINUTE_SUFFIX.items()}
+    if suffix not in suffix_to_minute:
+        raise ValueError(f"Unbekannte ZERF-Minuten: {value!r}")
+    minute = suffix_to_minute[suffix]
+    if hour == 24 and minute == 0:
+        return "24:00"
+    if hour < 0 or hour > 23:
+        raise ValueError(f"Ungültige ZERF-Zeit: {value!r}")
+    return f"{hour:02d}:{minute:02d}"
+
+
 def format_duration_minutes(total_minutes: int, include_sign: bool = False) -> str:
     sign = ""
     minutes = total_minutes

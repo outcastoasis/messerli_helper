@@ -161,7 +161,7 @@ class AutomationWorker(QThread):
 
             for step in self.steps:
                 self._ensure_not_aborted()
-                logger.info("Automation step: %s %s", step.action, step.value)
+                logger.info("Automation step: %s", step.action)
                 if step.action == "write":
                     self._write_text(step.value)
                 elif step.action == "press":
