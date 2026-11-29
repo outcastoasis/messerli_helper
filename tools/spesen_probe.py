@@ -125,23 +125,53 @@ def main(argv: list[str]) -> int:
             spesen: dict[str, Any] = {}
             for day in days[:5]:
                 entry: dict[str, Any] = {}
-                try:
-                    entry["tagesliste"] = gateway._json_request(
-                        "GET", "/Spesen/GetDayListSet", params={"Datum": day}
-                    )
-                    entry["tageskonfiguration"] = gateway._json_request(
-                        "POST", "/Spesen/GetDayEditSet", data={"Datum": day}
-                    )
-                    details = []
-                    for item in (entry["tagesliste"] or {}).get("Items", []) or []:
-                        recid = item.get("Recid") if isinstance(item, dict) else None
-                        if recid:
-                            details.append(
-                                gateway._json_request("GET", f"/Spesen/GetSpesen/{recid}")
-                            )
-                    entry["details"] = details
-                except Exception as exc:
-                    entry["fehler"] = str(exc)
+                # Wie bei den Zeiten liegt der Spesen-Controller im Bereich "Zeit".
+                def read(label: str, method: str, path: str, **kwargs: Any) -> Any:
+                    try:
+                        value = gateway._json_request(method, path, **kwargs)
+                    except Exception as exc:
+                        entry.setdefault("fehler", {})[label] = str(exc)
+                        return None
+                    entry[label] = value
+                    return value
+
+                listing = read(
+                    "tagesliste", "GET", "/Zeit/Spesen/GetDayListSet", params={"Datum": day}
+                )
+                read("tageskonfiguration", "POST", "/Zeit/Spesen/GetDayEditSet", data={"Datum": day})
+                read(
+                    "auftraege_spesen",
+                    "GET",
+                    "/Zeit/Auftrag/GetAuftraegeByDatum",
+                    params={"datum": day, "kostenartType": 2},
+                )
+                details = []
+                recids = []
+                if isinstance(listing, dict):
+                    items = listing.get("Items") or []
+                elif isinstance(listing, list):
+                    items = listing
+                else:
+                    items = []
+                for item in items:
+                    recid = item.get("Recid") if isinstance(item, dict) else None
+                    if recid:
+                        recids.append(recid)
+                for recid in recids:
+                    try:
+                        detail = gateway._json_request("GET", f"/Zeit/Spesen/GetSpesen/{recid}")
+                    except Exception as exc:
+                        detail = {"fehler": str(exc), "recid": recid}
+                    details.append(detail)
+                    auftrag = detail.get("Auftrag_Recid") if isinstance(detail, dict) else None
+                    if auftrag is not None:
+                        read(
+                            f"auftrag_details_{auftrag}",
+                            "GET",
+                            "/Zeit/Auftrag/GetDetailsByAuftrag",
+                            params={"recidAuftrag": auftrag, "Datum": day, "kostenartType": 2},
+                        )
+                entry["details"] = details
                 spesen[day] = entry
             report["spesen_daten"] = spesen
             for day in days:
