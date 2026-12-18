@@ -46,7 +46,7 @@ def build_steps_for_block(
             AutomationStep("press", "enter"),
             AutomationStep("write", type_code),
             AutomationStep("press", "enter"),
-            AutomationStep("write", block.remark),
+            AutomationStep("write", block.effective_comment or block.remark),
             AutomationStep("press", "enter"),
             AutomationStep("write", from_time),
             AutomationStep("press", "enter"),
@@ -58,16 +58,12 @@ def build_steps_for_block(
             steps.extend(build_lunch_expense_steps())
         return steps
 
-    cost_type = WORK_COST_TYPES.get(block.remark)
+    cost_type = block.cost_type_code or WORK_COST_TYPES.get(block.remark)
     if cost_type is None:
         raise ValueError(f"Unbekannte Kostenart für Bemerkung: {block.remark}")
 
-    remark_text = (
-        block.custom_remark.strip()
-        if block.remark == GENERAL_WORK_REMARK
-        else block.remark
-    )
-    if block.remark == GENERAL_WORK_REMARK and not remark_text:
+    remark_text = block.effective_comment
+    if block.cost_type_code == WORK_COST_TYPES[GENERAL_WORK_REMARK] and not remark_text:
         raise ValueError("Allgemeine Bemerkung darf nicht leer sein.")
 
     return [

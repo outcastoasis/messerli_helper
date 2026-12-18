@@ -10,6 +10,7 @@ from app.constants import (
     COMPENSATION_REMARKS,
     GENERAL_WORK_REMARK,
     WORK_REMARKS,
+    WORK_COST_TYPES,
 )
 from app.models.project_template import ProjectTemplate
 from app.models.time_block import TimeBlock
@@ -61,6 +62,22 @@ def validate_block(block: TimeBlock) -> list[ValidationIssue]:
             )
         )
 
+    if (
+        block.block_type == BLOCK_TYPE_WORK
+        and not block.project_number.strip()
+        and not block.cost_type_code.strip()
+    ):
+        # Typisch für übernommene Kalendertermine: eine klare Meldung statt drei.
+        label = f" «{block.effective_comment}»" if block.effective_comment else ""
+        issues.append(
+            ValidationIssue(
+                "assignment_required",
+                f"{block.start_time}–{block.end_time}{label}: Projekt und Kostenart zuweisen.",
+                block.id,
+            )
+        )
+        return issues
+
     if block.block_type == BLOCK_TYPE_WORK and not block.project_number.strip():
         issues.append(
             ValidationIssue(
@@ -68,9 +85,17 @@ def validate_block(block: TimeBlock) -> list[ValidationIssue]:
             )
         )
 
-    if not block.remark.strip():
-        issues.append(ValidationIssue("remark_required", "Bemerkung fehlt.", block.id))
-    elif block.block_type == BLOCK_TYPE_WORK and block.remark not in WORK_REMARKS:
+    if not block.cost_type_code.strip():
+        issues.append(ValidationIssue("cost_type_required", "Kostenart fehlt.", block.id))
+    if (
+        block.block_type == BLOCK_TYPE_WORK
+        and block.cost_type_code in WORK_COST_TYPES.values()
+        and block.remark not in WORK_REMARKS
+    ) or (
+        block.block_type == BLOCK_TYPE_WORK
+        and not block.cost_type_code
+        and block.remark not in WORK_REMARKS
+    ):
         issues.append(
             ValidationIssue(
                 "remark_invalid",
@@ -98,8 +123,8 @@ def validate_block(block: TimeBlock) -> list[ValidationIssue]:
 
     if (
         block.block_type == BLOCK_TYPE_WORK
-        and block.remark == GENERAL_WORK_REMARK
-        and not block.custom_remark.strip()
+        and block.cost_type_code == "10"
+        and not block.effective_comment
     ):
         issues.append(
             ValidationIssue(

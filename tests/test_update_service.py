@@ -1,4 +1,9 @@
 from app.services.update_service import GitHubReleaseUpdater, clean_version, is_version_newer
+from app.metadata import APP_GITHUB_UPDATES_ENABLED
+
+
+def test_public_build_enables_github_update_channel() -> None:
+    assert APP_GITHUB_UPDATES_ENABLED is True
 
 
 class FakeUpdater(GitHubReleaseUpdater):

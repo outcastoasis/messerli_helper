@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QTimer, Qt
+from PySide6.QtCore import QDate, QSize, QTimer, Qt
 from PySide6.QtGui import QAction, QColor, QTextCharFormat
 from PySide6.QtWidgets import (
     QApplication,
@@ -36,6 +36,7 @@ from app.automation.sequence import build_steps_for_blocks
 from app.constants import (
     APP_ALWAYS_SHOW_TUTORIAL_ON_START,
     APP_NAME,
+    APP_UPDATE_CHANNEL_LABEL,
     BLOCK_TYPE_BREAK,
     BLOCK_TYPE_COMPENSATION,
     BLOCK_TYPE_WORK,
@@ -44,8 +45,19 @@ from app.constants import (
 )
 from app.models.preferences import AppPreferences
 from app.models.project_template import ProjectTemplate
+from app.models.sync import DayInspectionResult, SyncPlan
 from app.models.time_block import TimeBlock
+from app.integrations.messerli_web.client import MesserliWebConfig
+from app.services.credential_service import CredentialService
+from app.services.day_replace_service import ReplacePreview, ReplaceResult
+from app.services.calendar_service import (
+    CalendarDay,
+    block_from_candidate,
+    build_candidates,
+)
 from app.services.day_service import DayService
+from app.services.pc_activity_service import PcActivity
+from app.services.project_catalog_service import ProjectCatalogStore
 from app.services.update_service import (
     AppUpdate,
     GitHubReleaseUpdater,
@@ -53,9 +65,22 @@ from app.services.update_service import (
     UpdateError,
 )
 from app.ui.block_editor import BlockEditorDialog
+from app.ui.assistant_workers import CalendarLoadWorker, PcActivityWorker
+from app.ui.calendar_import_dialog import CalendarImportDialog
+from app.ui.replace_dialog import ReplaceConfirmationDialog
 from app.ui.responsive import target_window_height
-from app.ui.template_panel import ProjectTemplatesWidget
+from app.ui.template_manager_dialog import TemplateManagerDialog
+from app.ui.settings_dialog import PAGE_ABOUT, PAGE_WEBAPP, SettingsDialog
+from app.ui.template_panel import ProjectTemplatesWidget, asset_icon, create_busy_bar
 from app.ui.timeline_widget import DayTimelineWidget
+from app.ui.sync_preview_dialog import SyncPreviewDialog
+from app.ui.sync_workers import (
+    ProjectCatalogWorker,
+    ReplaceExecuteWorker,
+    ReplacePreviewWorker,
+    SyncExecuteWorker,
+    SyncPlanWorker,
+)
 from app.ui.tutorial import TutorialController
 from app.ui.update_workers import UpdateCheckWorker, UpdateDownloadWorker
 from app.utils.paths import get_bundle_dir
@@ -86,6 +111,7 @@ class MainWindow(QMainWindow):
         self.service = service
         self.updater = updater
         self.blocks: list[TimeBlock] = []
+        self.remote_cost_types = []
         self._had_existing_user_data = self.service.has_existing_user_data()
         self.templates: list[ProjectTemplate] = self.service.load_templates()
         self.preferences: AppPreferences = self.service.load_preferences()
@@ -105,6 +131,16 @@ class MainWindow(QMainWindow):
             lambda: self._set_lunch_expenses_notice("")
         )
         self.worker: AutomationWorker | None = None
+        self.sync_worker: (
+            SyncPlanWorker
+            | SyncExecuteWorker
+            | ReplacePreviewWorker
+            | ReplaceExecuteWorker
+            | None
+        ) = None
+        self.credential_service = CredentialService()
+        self.pc_activity_worker: PcActivityWorker | None = None
+        self.calendar_worker: CalendarLoadWorker | None = None
         self.update_check_worker: UpdateCheckWorker | None = None
         self.update_download_worker: UpdateDownloadWorker | None = None
         self.update_progress_dialog: QProgressDialog | None = None
@@ -123,6 +159,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(500, 560)
         self._fit_initial_size_to_display()
         self._build_ui()
+        self._apply_view_settings(reload_markers=False)
         self._load_day(self.current_date)
         if self.updater is not None:
             QTimer.singleShot(1500, self._check_for_updates_in_background)
@@ -155,6 +192,19 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
+        if (
+            self.sync_worker is not None
+            and self.sync_worker.isRunning()
+            and getattr(self.sync_worker, "is_write_operation", False)
+        ):
+            QMessageBox.information(
+                self,
+                "Messerli Web",
+                "Eine bestätigte ZERF-Schreiboperation läuft noch. Das Fenster "
+                "kann erst nach ihrer sicheren Nachprüfung geschlossen werden.",
+            )
+            event.ignore()
+            return
         self._persist_current_day()
         if self.worker is not None and self.worker.isRunning():
             self.worker.request_abort()
@@ -164,6 +214,11 @@ class MainWindow(QMainWindow):
             and self.update_check_worker.isRunning()
         ):
             self.update_check_worker.wait(2000)
+        if self.sync_worker is not None and self.sync_worker.isRunning():
+            self.sync_worker.wait(2000)
+        for reader in (self.pc_activity_worker, self.calendar_worker):
+            if reader is not None and reader.isRunning():
+                reader.wait(3000)
         super().closeEvent(event)
 
     def bring_to_front(self) -> None:
@@ -231,11 +286,32 @@ class MainWindow(QMainWindow):
         self.update_button.setCursor(Qt.PointingHandCursor)
         self.update_button.clicked.connect(self._check_for_updates_manually)
         self.update_button.setEnabled(self.updater is not None)
+        if self.updater is None:
+            self.update_button.setText(APP_UPDATE_CHANNEL_LABEL)
+            self.update_button.setToolTip(
+                "Updates erfolgen nur per lokalem Installer; diese Sonderversion "
+                "kontaktiert GitHub Releases nicht."
+            )
         app_actions_layout.addWidget(self.update_button)
         self.tutorial_button = QPushButton("Einführung")
         self.tutorial_button.setCursor(Qt.PointingHandCursor)
         self.tutorial_button.clicked.connect(self.start_tutorial)
         app_actions_layout.addWidget(self.tutorial_button)
+        self.settings_button = QToolButton()
+        self.settings_button.setObjectName("SettingsButton")
+        self.settings_button.setIcon(asset_icon("settings.svg"))
+        self.settings_button.setIconSize(QSize(18, 18))
+        self.settings_button.setFixedSize(34, 34)
+        self.settings_button.setCursor(Qt.PointingHandCursor)
+        self.settings_button.setToolTip("Einstellungen")
+        self.settings_button.setAccessibleName("Einstellungen")
+        self.settings_button.setStyleSheet(
+            "QToolButton#SettingsButton { background: #FFFFFF; border: 1px solid #CBD5E1;"
+            " border-radius: 8px; }"
+            "QToolButton#SettingsButton:hover { background: #F1F5F9; border-color: #64748B; }"
+        )
+        self.settings_button.clicked.connect(lambda: self._open_settings(PAGE_ABOUT))
+        app_actions_layout.addWidget(self.settings_button)
 
         self.date_edit = QDateEdit()
         self.date_edit.setCalendarPopup(True)
@@ -300,6 +376,17 @@ class MainWindow(QMainWindow):
         date_actions_layout.addWidget(date_nav_widget)
         date_actions_layout.addWidget(self.today_button)
         date_actions_layout.addWidget(self.copy_paste_button)
+        self.calendar_button = QPushButton("Kalender")
+        self.calendar_button.setObjectName("CalendarImportButton")
+        self.calendar_button.setIcon(asset_icon("calendar-plus.svg"))
+        self.calendar_button.setIconSize(QSize(16, 16))
+        self.calendar_button.setCursor(Qt.PointingHandCursor)
+        self.calendar_button.setToolTip(
+            "Kalendereinträge anlegen: Outlook-Termine dieses Tages als Einträge "
+            "ohne Projekt übernehmen (Titel = Bemerkung)."
+        )
+        self.calendar_button.clicked.connect(self._start_calendar_import)
+        date_actions_layout.addWidget(self.calendar_button)
 
         main_layout.addLayout(self.toolbar_layout)
         self._update_toolbar_layout(force=True)
@@ -364,7 +451,7 @@ class MainWindow(QMainWindow):
         self.templates_widget = ProjectTemplatesWidget()
         self.templates_widget.setObjectName("TemplatesPanel")
         self.templates_widget.set_templates(self.templates)
-        self.templates_widget.templates_changed.connect(self._templates_updated)
+        self.templates_widget.manage_requested.connect(self._open_template_manager)
         sidebar_layout.addWidget(self.templates_widget)
 
         validation_group = QGroupBox("Validierung")
@@ -415,13 +502,21 @@ class MainWindow(QMainWindow):
             1,
             alignment=Qt.AlignRight,
         )
+        self.pc_activity_label = QLabel("")
+        self.pc_activity_label.setObjectName("PcActivityLabel")
+        self.pc_activity_label.setStyleSheet("color: #0F766E;")
+        self.pc_activity_label.setToolTip(
+            "Erste Anmeldung bzw. erstes Aufwachen und letzte Abmeldung bzw. "
+            "Energiesparmodus laut Windows – nur zur Orientierung."
+        )
+        self.pc_activity_label.setVisible(False)
+        productivity_layout.addWidget(self.pc_activity_label, 2, 0, 1, 2)
         sidebar_layout.addWidget(productivity_group)
 
-        controls_group = QGroupBox("Automation")
-        controls_layout = QVBoxLayout(controls_group)
-        controls_layout.setContentsMargins(10, 14, 10, 10)
-        self.status_label = QLabel("bereit")
-        self.status_label.setObjectName("StatusLabel")
+        lunch_group = QGroupBox("Mittagsspesen")
+        self.lunch_expenses_group = lunch_group
+        lunch_layout = QVBoxLayout(lunch_group)
+        lunch_layout.setContentsMargins(10, 14, 10, 10)
         self.lunch_expenses_checkbox = QCheckBox("Inkl. Mittagspesen")
         checked_icon = (
             get_bundle_dir() / "app" / "ui" / "assets" / "checkbox_checked.svg"
@@ -457,17 +552,56 @@ class MainWindow(QMainWindow):
         self.lunch_expenses_checkbox.stateChanged.connect(
             self._lunch_expenses_checkbox_changed
         )
+        lunch_layout.addWidget(self.lunch_expenses_checkbox)
+        sidebar_layout.addWidget(lunch_group)
+
+        web_group = QGroupBox("Messerli Web")
+        self.web_group = web_group
+        web_layout = QVBoxLayout(web_group)
+        web_layout.setContentsMargins(10, 14, 10, 10)
+        self.web_connection_label = QLabel("Nicht verbunden")
+        self.web_connection_label.setWordWrap(True)
+        self.web_settings_button = QPushButton("Verbindung konfigurieren")
+        self.web_settings_button.clicked.connect(self._open_web_settings)
+        web_actions = QVBoxLayout()
+        self.sync_preview_button = QPushButton("Lokale Einträge übertragen")
+        self.sync_preview_button.setToolTip(
+            "Ergänzt ZERF um fehlende Einträge dieses Tages; vorhandene ZERF-Einträge "
+            "bleiben unverändert."
+        )
+        self.sync_preview_button.clicked.connect(
+            lambda: self._start_sync_preview(execute_after=True)
+        )
+        self.replace_day_button = QPushButton("In Webapp überschreiben")
+        self.replace_day_button.setObjectName("PrimaryButton")
+        self.replace_day_button.setCursor(Qt.PointingHandCursor)
+        self.replace_day_button.setToolTip(
+            "Gleicht ZERF für den angezeigten Tag genau an den Helper an: fehlende "
+            "Einträge werden angelegt, abweichende überschrieben, übrige offene "
+            "ZERF-Einträge gelöscht. Vorher wird eine Vorschau angezeigt."
+        )
+        self.replace_day_button.clicked.connect(self._start_replace_preview)
+        web_actions.addWidget(self.sync_preview_button)
+        web_actions.addWidget(self.replace_day_button)
+        self.web_progress_bar = create_busy_bar("WebProgressBar")
+        web_layout.addWidget(self.web_connection_label)
+        web_layout.addWidget(self.web_progress_bar)
+        web_layout.addWidget(self.web_settings_button)
+        web_layout.addLayout(web_actions)
+        sidebar_layout.addWidget(web_group)
+
+        controls_group = QGroupBox("Windows Eingabe")
+        self.controls_group = controls_group
+        controls_layout = QVBoxLayout(controls_group)
+        controls_layout.setContentsMargins(10, 14, 10, 10)
+        self.status_label = QLabel("bereit")
+        self.status_label.setObjectName("StatusLabel")
         self.fill_button = QPushButton("Ausfüllen in Messerli")
         self.fill_button.setObjectName("PrimaryButton")
         self.fill_button.setCursor(Qt.PointingHandCursor)
         self.fill_button.clicked.connect(self._prepare_fill)
-        fill_options_layout = QHBoxLayout()
-        fill_options_layout.setContentsMargins(0, 0, 0, 0)
-        fill_options_layout.setSpacing(10)
-        fill_options_layout.addWidget(self.lunch_expenses_checkbox)
-        fill_options_layout.addWidget(self.fill_button, stretch=1)
         controls_layout.addWidget(self.status_label)
-        controls_layout.addLayout(fill_options_layout)
+        controls_layout.addWidget(self.fill_button)
         sidebar_layout.addWidget(controls_group)
         sidebar_layout.addStretch()
 
@@ -665,6 +799,11 @@ class MainWindow(QMainWindow):
             QPushButton#PrimaryButton:hover {
                 background: #BAE6FD;
                 border-color: #0284C7;
+            }
+            QPushButton#PrimaryButton:disabled {
+                background: #E2E8F0;
+                color: #94A3B8;
+                border-color: #CBD5E1;
             }
             QPushButton:disabled {
                 background: #E2E8F0;
@@ -877,7 +1016,7 @@ class MainWindow(QMainWindow):
                 self.productivity_group
             ),
             template_target=lambda: self._sidebar_tutorial_target(
-                getattr(self.templates_widget, "form_group", None)
+                getattr(self.templates_widget, "manage_button", None)
             ),
             timeline_target=lambda: self.timeline_scroll,
             validation_target=lambda: self._sidebar_tutorial_target(
@@ -943,6 +1082,7 @@ class MainWindow(QMainWindow):
         self._update_calendar_formats(self.calendar_widget, qdate)
         self._update_today_button_state(qdate)
         self._set_status("bereit")
+        self._request_pc_activity()
         logger.info("Loaded day %s with %s blocks", day, len(self.blocks))
 
     def _update_today_button_state(self, selected_date: QDate) -> None:
@@ -1005,7 +1145,501 @@ class MainWindow(QMainWindow):
             and self.worker is None
         )
         self.lunch_expenses_checkbox.setEnabled(self.worker is None)
+        self._refresh_web_buttons()
         self._update_lunch_expenses_checkbox()
+
+    def _refresh_web_buttons(self) -> None:
+        if not hasattr(self, "replace_day_button"):
+            return
+        no_web_worker = self.sync_worker is None
+        blocking_issues = self._blocking_validation_issues(
+            self.service.validate_day(self.blocks)
+        )
+        web_ready = bool(self.blocks) and not blocking_issues and no_web_worker
+        self.sync_preview_button.setEnabled(web_ready)
+        # Überschreiben ist auch für einen leeren Tag möglich (ZERF-Tag leeren);
+        # die Bestätigung listet jede Löschung einzeln auf.
+        self.replace_day_button.setEnabled(not blocking_issues and no_web_worker)
+        self.web_settings_button.setEnabled(no_web_worker)
+
+    def _open_web_settings(self) -> None:
+        self._open_settings(PAGE_WEBAPP)
+
+    def _open_settings(self, page: str = PAGE_ABOUT) -> None:
+        dialog = SettingsDialog(
+            self.preferences,
+            self.credential_service,
+            self.service.storage.root_dir,
+            self,
+            start_page=page,
+        )
+        if not dialog.exec():
+            return
+        self.service.save_preferences(self.preferences)
+        status = dialog.last_connection_status
+        if status is not None:
+            self.web_connection_label.setText(
+                f"Verbunden als {status.username} · Zertifikat: {status.certificate_mode}"
+            )
+        self._apply_view_settings()
+
+    def _apply_view_settings(self, *, reload_markers: bool = True) -> None:
+        prefs = self.preferences
+        self.web_group.setVisible(prefs.show_web_tile)
+        self.calendar_button.setVisible(prefs.show_calendar_button)
+        if not prefs.show_pc_markers:
+            self.timeline.set_pc_markers(None, None)
+            self.pc_activity_label.setVisible(False)
+        elif reload_markers:
+            self._request_pc_activity()
+        self._update_toolbar_layout(force=True)
+
+    # ---------------------------------------------------------- PC-Zeiten
+    def _request_pc_activity(self) -> None:
+        if not self.preferences.show_pc_markers:
+            self.timeline.set_pc_markers(None, None)
+            self.pc_activity_label.setVisible(False)
+            return
+        if self.pc_activity_worker is not None:
+            # Ergebnis eines älteren Tages wird beim Eintreffen verworfen.
+            self._pc_activity_pending = True
+            return
+        self._pc_activity_pending = False
+        worker = PcActivityWorker(self.service.storage.root_dir, self.current_date, self)
+        self.pc_activity_worker = worker
+        worker.completed.connect(self._pc_activity_loaded)
+        worker.finished.connect(self._pc_activity_worker_finished)
+        worker.start()
+
+    def _pc_activity_loaded(self, activity: object) -> None:
+        if not isinstance(activity, PcActivity) or activity.day != self.current_date:
+            return
+        if not self.preferences.show_pc_markers:
+            return
+        self.timeline.set_pc_markers(activity.first_on, activity.last_off)
+        self.pc_activity_label.setText(activity.summary())
+        self.pc_activity_label.setVisible(activity.has_data)
+
+    def _pc_activity_worker_finished(self) -> None:
+        worker = self.pc_activity_worker
+        self.pc_activity_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if getattr(self, "_pc_activity_pending", False):
+            self._request_pc_activity()
+
+    # ------------------------------------------------------------ Kalender
+    def _start_calendar_import(self) -> None:
+        if self.calendar_worker is not None:
+            return
+        self.calendar_button.setEnabled(False)
+        self.calendar_button.setText("Kalender wird gelesen …")
+        self._update_toolbar_layout(force=True)
+        worker = CalendarLoadWorker(
+            self.current_date, self.preferences.calendar_mailbox, self
+        )
+        self.calendar_worker = worker
+        worker.completed.connect(self._calendar_loaded)
+        worker.failed.connect(self._calendar_failed)
+        worker.finished.connect(self._calendar_worker_finished)
+        worker.start()
+
+    def _calendar_worker_finished(self) -> None:
+        worker = self.calendar_worker
+        self.calendar_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self.calendar_button.setEnabled(True)
+        self.calendar_button.setText("Kalender")
+        self._update_toolbar_layout(force=True)
+
+    def _calendar_failed(self, message: str) -> None:
+        QMessageBox.warning(self, "Kalendereinträge anlegen", message)
+
+    def _calendar_loaded(self, result: object) -> None:
+        if not isinstance(result, CalendarDay):
+            return
+        if result.day != self.current_date:
+            QMessageBox.information(
+                self,
+                "Kalendereinträge anlegen",
+                "Der Tag wurde während des Lesens gewechselt. Bitte erneut auf "
+                "«Kalender» klicken.",
+            )
+            return
+        prefs = self.preferences
+        candidates = build_candidates(
+            result.day,
+            result.appointments,
+            self.blocks,
+            include_all_day=prefs.calendar_include_all_day,
+            include_free=prefs.calendar_include_free,
+            hide_private_titles=prefs.calendar_hide_private_titles,
+        )
+        if not candidates:
+            QMessageBox.information(
+                self,
+                "Kalendereinträge anlegen",
+                "Für diesen Tag sind in Outlook keine Termine eingetragen.",
+            )
+            return
+        dialog = CalendarImportDialog(result.day, result.mailbox, candidates, self)
+        if not dialog.exec():
+            return
+        new_blocks = [
+            block_from_candidate(result.day, candidate)
+            for candidate in dialog.selected_candidates()
+        ]
+        if not new_blocks:
+            return
+        self.blocks.extend(new_blocks)
+        self._persist_current_day()
+        self._refresh_lists()
+        self._set_day_action_status(
+            f"{len(new_blocks)} Termin{'e' if len(new_blocks) != 1 else ''} "
+            "übernommen – Projekte zuweisen"
+        )
+
+    def _web_config(self) -> MesserliWebConfig:
+        return MesserliWebConfig(
+            self.preferences.web_base_url,
+            self.preferences.certificate_mode,
+            self.preferences.certificate_fingerprint,
+        )
+
+    def _web_is_configured(self) -> bool:
+        return bool(
+            self.preferences.web_base_url.strip()
+            and self.preferences.web_username.strip()
+        )
+
+    def _web_credentials(self) -> tuple[str, str] | None:
+        username = self.preferences.web_username.strip()
+        try:
+            password = self.credential_service.get_password(username) or ""
+        except RuntimeError as exc:
+            QMessageBox.warning(self, "Messerli Web", str(exc))
+            return None
+        if not username or not password:
+            QMessageBox.information(
+                self,
+                "Messerli Web",
+                "Bitte zuerst Benutzername und Passwort unter „Verbindung konfigurieren“ hinterlegen.",
+            )
+            return None
+        return username, password
+
+    def _web_connection_or_warn(self) -> tuple[MesserliWebConfig, str, str] | None:
+        try:
+            config = self._web_config()
+        except (RuntimeError, ValueError) as exc:
+            QMessageBox.warning(self, "Messerli Web", str(exc))
+            return None
+        credentials = self._web_credentials()
+        if credentials is None:
+            return None
+        username, password = credentials
+        return config, username, password
+
+    def _start_sync_preview(self, *, execute_after: bool) -> None:
+        if self.sync_worker is not None:
+            return
+        issues = self._blocking_validation_issues(self.service.validate_day(self.blocks))
+        if execute_after and issues:
+            QMessageBox.warning(
+                self, "ZERF-Vorschau", "\n".join(issue.message for issue in issues)
+            )
+            return
+        connection = self._web_connection_or_warn()
+        if connection is None:
+            return
+        config, username, password = connection
+        self._set_sync_busy(True, "ZERF-Tag wird gelesen und abgeglichen …")
+        worker = SyncPlanWorker(
+            config,
+            username,
+            password,
+            self.current_date,
+            self.blocks,
+            self.service.storage.root_dir,
+            self,
+            include_lunch_expense=self.lunch_expenses_checkbox.isChecked(),
+        )
+        self.sync_worker = worker
+        worker.completed.connect(
+            lambda inspection: self._sync_plan_completed(inspection, execute_after)
+        )
+        worker.failed.connect(self._sync_failed)
+        worker.start()
+
+    def _sync_plan_completed(
+        self,
+        preview_obj: object,
+        execute_after: bool,
+    ) -> None:
+        self._finish_sync_worker()
+        inspection_obj = getattr(preview_obj, "inspection", preview_obj)
+        expense_actions = tuple(getattr(preview_obj, "expense_actions", ()))
+        if not isinstance(inspection_obj, DayInspectionResult):
+            self._sync_failed("Ungültiges ZERF-Prüfergebnis.")
+            return
+        self.web_connection_label.setText(
+            f"Tagesabruf erfolgreich · {inspection_obj.date} · "
+            f"{len(inspection_obj.remote_entries)} ZERF-Einträge"
+        )
+        plan = inspection_obj.sync_plan
+        self.remote_cost_types = list(plan.available_cost_types)
+        dialog = SyncPreviewDialog(
+            inspection_obj, execute_after, self, expense_actions=expense_actions
+        )
+        if not dialog.exec():
+            return
+        expense_changes = any(action.is_change for action in expense_actions)
+        if dialog.result_action == "execute" and execute_after and (
+            plan.writable_actions or expense_changes
+        ):
+            self._start_sync_execution(plan)
+
+    def _start_sync_execution(self, plan: SyncPlan) -> None:
+        connection = self._web_connection_or_warn()
+        if connection is None:
+            return
+        config, username, password = connection
+        self._set_sync_busy(True, "Bestätigte ZERF-Aktionen werden seriell übertragen …")
+        worker = SyncExecuteWorker(
+            config,
+            username,
+            password,
+            plan,
+            self.blocks,
+            self.service.storage.root_dir,
+            self,
+            include_lunch_expense=self.lunch_expenses_checkbox.isChecked(),
+        )
+        self.sync_worker = worker
+        worker.completed.connect(self._sync_execution_completed)
+        worker.failed.connect(self._sync_failed)
+        worker.start()
+
+    def _sync_execution_completed(self, result_obj: object) -> None:
+        self._finish_sync_worker()
+        items = getattr(result_obj, "items", ())
+        successes = sum(bool(item.success) for item in items)
+        failures = len(items) - successes
+        expense_results = tuple(getattr(result_obj, "expense_results", ()))
+        failures += sum(not item.success for item in expense_results)
+        details = "\n".join(
+            [f"• {self._block_label(item.local_block_id)}: {item.message}" for item in items]
+            + [f"• {item.message}" for item in expense_results]
+        ) or "Keine Schreibaktion war erforderlich."
+        if failures:
+            QMessageBox.warning(
+                self,
+                "ZERF-Synchronisation",
+                f"{successes} erfolgreich, {failures} fehlgeschlagen.\n\n{details}",
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "ZERF-Synchronisation",
+                f"{successes} Einträge erfolgreich verifiziert.\n\n{details}",
+            )
+        self.web_connection_label.setText(
+            f"Letzte Synchronisation: {successes} bestätigt, {failures} Fehler"
+        )
+
+    # ------------------------------------------------ In Webapp überschreiben
+    def _start_replace_preview(self) -> None:
+        if self.sync_worker is not None:
+            return
+        issues = self._blocking_validation_issues(self.service.validate_day(self.blocks))
+        if issues:
+            QMessageBox.warning(
+                self,
+                "In Webapp überschreiben",
+                "\n".join(issue.message for issue in issues),
+            )
+            return
+        connection = self._web_connection_or_warn()
+        if connection is None:
+            return
+        config, username, password = connection
+        self._persist_current_day()
+        self._set_sync_busy(True, "ZERF-Tag wird gelesen …")
+        worker = ReplacePreviewWorker(
+            config,
+            username,
+            password,
+            self.current_date,
+            self.blocks,
+            self.service.storage.root_dir,
+            self,
+            include_lunch_expense=self.lunch_expenses_checkbox.isChecked(),
+        )
+        self.sync_worker = worker
+        worker.completed.connect(self._replace_preview_completed)
+        worker.failed.connect(self._sync_failed)
+        worker.start()
+
+    def _replace_preview_completed(self, preview_obj: object) -> None:
+        self._finish_sync_worker()
+        if not isinstance(preview_obj, ReplacePreview):
+            self._sync_failed("Ungültiges ZERF-Prüfergebnis.")
+            return
+        self.web_connection_label.setText(
+            f"Tagesabruf erfolgreich · {preview_obj.date} · "
+            f"{len(preview_obj.inspection.remote_entries)} ZERF-Einträge"
+        )
+        if preview_obj.date != self.current_date:
+            return
+        dialog = ReplaceConfirmationDialog(preview_obj, self)
+        if not dialog.exec() or not preview_obj.can_execute:
+            return
+        self._start_replace_execution(preview_obj)
+
+    def _start_replace_execution(self, preview: ReplacePreview) -> None:
+        connection = self._web_connection_or_warn()
+        if connection is None:
+            return
+        config, username, password = connection
+        self._set_sync_busy(True, "ZERF-Tag wird überschrieben und nachgeprüft …")
+        worker = ReplaceExecuteWorker(
+            config,
+            username,
+            password,
+            preview,
+            self.blocks,
+            self.service.storage.root_dir,
+            self,
+            include_lunch_expense=self.lunch_expenses_checkbox.isChecked(),
+        )
+        self.sync_worker = worker
+        worker.completed.connect(self._replace_execution_completed)
+        worker.failed.connect(self._sync_failed)
+        worker.start()
+
+    def _replace_execution_completed(self, result_obj: object) -> None:
+        self._finish_sync_worker()
+        if not isinstance(result_obj, ReplaceResult):
+            self._sync_failed("Ungültiges Ergebnis beim Überschreiben.")
+            return
+        deleted = sum(item.success for item in result_obj.deletions)
+        written = sum(item.success for item in result_obj.writes)
+        lines: list[str] = []
+        if result_obj.message:
+            lines.append(result_obj.message)
+        lines.extend(
+            f"• Löschen Recid {item.remote_id}: {item.message}"
+            for item in result_obj.deletions
+            if not item.success
+        )
+        lines.extend(
+            f"• {self._block_label(item.local_block_id)}: {item.message}"
+            for item in result_obj.writes
+            if not item.success
+        )
+        if result_obj.unconfirmed_blocks:
+            lines.append(
+                "In ZERF nicht bestätigt: "
+                + ", ".join(self._block_label(block_id) for block_id in result_obj.unconfirmed_blocks)
+            )
+        if result_obj.unexpected_entries:
+            lines.append(
+                "Unerwartet noch in ZERF: "
+                + ", ".join(
+                    f"{entry.start_time}–{entry.end_time} {entry.project_display}"
+                    for entry in result_obj.unexpected_entries
+                )
+            )
+        lines.extend(f"• {item.message}" for item in result_obj.expense_results)
+        if result_obj.backup_path:
+            lines.append(f"Sicherung des vorherigen ZERF-Tags:\n{result_obj.backup_path}")
+        details = "\n\n".join(lines)
+        if result_obj.verified:
+            self.web_connection_label.setText(
+                f"Webapp überschrieben · {result_obj.date} · {deleted} gelöscht, "
+                f"{written} geschrieben, nachgeprüft"
+            )
+            QMessageBox.information(
+                self,
+                "In Webapp überschreiben",
+                f"ZERF entspricht jetzt dem Helper ({deleted} gelöscht, {written} "
+                "angelegt/überschrieben, nachgeprüft)."
+                + (f"\n\n{details}" if details else ""),
+            )
+        else:
+            self.web_connection_label.setText(
+                f"Überschreiben unvollständig · {result_obj.date} · bitte prüfen"
+            )
+            QMessageBox.warning(
+                self,
+                "In Webapp überschreiben",
+                "Das Überschreiben konnte nicht vollständig bestätigt werden.\n\n" + details,
+            )
+
+    def _block_label(self, block_id: str) -> str:
+        block = next((item for item in self.blocks if item.id == block_id), None)
+        if block is None:
+            return block_id
+        project = block.project_number or block.remark or ""
+        return f"{block.start_time}–{block.end_time} {project}".strip()
+
+    # ----------------------------------------------------- Gemeinsame Helfer
+    def _sync_failed(self, message: str) -> None:
+        self._finish_sync_worker()
+        self.web_connection_label.setText(f"Fehler: {message}")
+        QMessageBox.warning(self, "Messerli Web", message)
+
+    def _finish_sync_worker(self) -> None:
+        worker = self.sync_worker
+        self.sync_worker = None
+        if worker is not None:
+            worker.wait(1000)
+            worker.deleteLater()
+        self._set_sync_busy(False, "bereit")
+
+    def _set_sync_busy(self, busy: bool, status: str) -> None:
+        self._set_status(status)
+        if not hasattr(self, "replace_day_button"):
+            return
+        self.timeline.setEnabled(not busy)
+        self.date_edit.setEnabled(not busy)
+        self.web_progress_bar.setVisible(busy)
+        if busy:
+            self.web_connection_label.setText(status)
+            self.sync_preview_button.setEnabled(False)
+            self.replace_day_button.setEnabled(False)
+            self.web_settings_button.setEnabled(False)
+        else:
+            self._refresh_web_buttons()
+
+    # ------------------------------------------------------- Projektvorlagen
+    def _open_template_manager(self, template_id: str = "") -> None:
+        dialog = TemplateManagerDialog(
+            self.templates,
+            web_configured=self._web_is_configured(),
+            project_worker_factory=self._create_project_catalog_worker,
+            projects_day=self.current_date,
+            parent=self,
+            selected_template_id=template_id,
+            catalog_store=ProjectCatalogStore(self.service.storage.root_dir),
+        )
+        dialog.templates_changed.connect(self._templates_updated)
+        dialog.exec()
+
+    def _create_project_catalog_worker(self, parent) -> ProjectCatalogWorker | None:
+        connection = self._web_connection_or_warn()
+        if connection is None:
+            return None
+        config, username, password = connection
+        return ProjectCatalogWorker(
+            config,
+            username,
+            password,
+            self.current_date,
+            self.service.storage.root_dir,
+            parent,
+        )
 
     def _lunch_expenses_checkbox_changed(self, _state: int) -> None:
         if self._updating_lunch_expenses_checkbox:
@@ -1104,7 +1738,12 @@ class MainWindow(QMainWindow):
             remark=self.preferences.last_work_remark,
         )
         dialog = BlockEditorDialog(
-            block, self.templates, self.preferences, is_new=True, parent=self
+            block,
+            self.templates,
+            self.preferences,
+            is_new=True,
+            parent=self,
+            remote_cost_types=self.remote_cost_types,
         )
         if dialog.exec() and dialog.result_block:
             self.blocks.append(dialog.result_block)
@@ -1117,7 +1756,12 @@ class MainWindow(QMainWindow):
         if block is None:
             return
         dialog = BlockEditorDialog(
-            block, self.templates, self.preferences, is_new=False, parent=self
+            block,
+            self.templates,
+            self.preferences,
+            is_new=False,
+            parent=self,
+            remote_cost_types=self.remote_cost_types,
         )
         if not dialog.exec():
             return
@@ -1170,6 +1814,7 @@ class MainWindow(QMainWindow):
     def _templates_updated(self, templates: list[ProjectTemplate]) -> None:
         self.templates = templates
         self.service.save_templates(templates)
+        self.templates_widget.set_templates(templates)
         self.service.sync_project_badge_assignments(self.templates, self.preferences)
         self.service.save_preferences(self.preferences)
         self.timeline.set_templates(templates)

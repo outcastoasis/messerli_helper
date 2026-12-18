@@ -516,6 +516,21 @@ class TutorialController(QObject):
     def _build_steps(self) -> list[TutorialStep]:
         new_feature_steps = [
             TutorialStep(
+                title="Neue RTS-Kostenarten und getrennte Bemerkung",
+                description=(
+                    "Die Kostenarten 30.05 Detailplanung, 30.06 Programmierung und "
+                    "30.07 IBN sind nun direkt auswählbar. Kostenart und frei editierbare "
+                    "ZERF-Bemerkung werden getrennt gespeichert."
+                ),
+                host_resolver=lambda: self._demo_dialog,
+                target_resolver=lambda: (
+                    self._demo_dialog.remark_section_widget
+                    if self._demo_dialog is not None
+                    else None
+                ),
+                on_enter=lambda controller: controller._ensure_demo_dialog(),
+            ),
+            TutorialStep(
                 title="Freie Bemerkung mit 10: Allgemein",
                 description=(
                     f"Im Zeitblock-Pop-up gibt es jetzt {GENERAL_WORK_REMARK}. "
@@ -550,21 +565,22 @@ class TutorialController(QObject):
 
         return [
             TutorialStep(
-                title="Projektvorlagen auswählen und bearbeiten",
+                title="Projektvorlagen",
                 description=(
-                    "Hier siehst du die Liste aller gespeicherten Projekte. "
-                    "Wähle eine Vorlage aus, um sie darunter zu bearbeiten oder "
-                    "als Favorit hinzuzufügen beziehungsweise wieder zu entfernen."
+                    "Hier siehst du die Projektvorlagen, die beim Erfassen eines "
+                    "Zeitblocks angeboten werden. Mit einem Doppelklick öffnest du "
+                    "eine Vorlage zum Bearbeiten."
                 ),
                 host_resolver=lambda: self.window,
                 target_resolver=self._project_list_target,
             ),
             TutorialStep(
-                title="Vorlage bearbeiten",
+                title="Projektvorlagen verwalten",
                 description=(
-                    "Hier legst du eine Projektnummer an, setzt sie bei Bedarf als "
-                    "Favorit und wählst eine Standardbemerkung. Diese Kombination "
-                    "erspart dir später viele Klicks im Zeitblock-Dialog."
+                    "Über den Stift öffnest du die Vorlagenverwaltung. Dort legst du "
+                    "Projektnummern an, setzt Favoriten, wählst eine Standardbemerkung, "
+                    "blendest Vorlagen mit dem Auge aus und übernimmst Projekte direkt "
+                    "aus der ZERF-Webapp."
                 ),
                 host_resolver=lambda: self.window,
                 target_resolver=self._template_target,
@@ -594,12 +610,12 @@ class TutorialController(QObject):
                 on_enter=lambda controller: controller._ensure_demo_dialog(),
             ),
             TutorialStep(
-                title="Bemerkung passend setzen",
+                title="Kostenart und Bemerkung passend setzen",
                 description=(
-                    "Direkt darunter wählst du die Bemerkung aus. So ist jeder "
-                    "Zeitblock sauber kategorisiert, zum Beispiel Admin, Meeting "
-                    "oder Sys. Installation. Für freie Texte nutzt du "
-                    f"{GENERAL_WORK_REMARK}; dabei wird Kostenart 10 geschrieben."
+                    "Direkt darunter wählst du die Kostenart aus und erfasst die "
+                    "Bemerkung separat. Zur Auswahl gehören auch Ing. Detailplanung, "
+                    "Ing. Programmierung und Ing. IBN. Für allgemeine Kostenart 10 "
+                    f"nutzt du {GENERAL_WORK_REMARK}."
                 ),
                 host_resolver=lambda: self._demo_dialog,
                 target_resolver=lambda: (

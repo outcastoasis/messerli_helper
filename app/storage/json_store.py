@@ -27,7 +27,11 @@ class JsonStorage:
         return [TimeBlock.from_dict(item) for item in payload.get("blocks", [])]
 
     def save_day(self, day: str, blocks: list[TimeBlock]) -> None:
-        payload = {"date": day, "blocks": [block.to_dict() for block in blocks]}
+        payload = {
+            "schema_version": 2,
+            "date": day,
+            "blocks": [block.to_dict() for block in blocks],
+        }
         self._write_json(self.days_dir / f"{day}.json", payload)
 
     def load_templates(self) -> list[ProjectTemplate]:
@@ -66,5 +70,9 @@ class JsonStorage:
 
     @staticmethod
     def _write_json(file_path: Path, payload) -> None:
-        with file_path.open("w", encoding="utf-8") as handle:
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = file_path.with_suffix(file_path.suffix + ".tmp")
+        with temporary.open("w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.flush()
+        temporary.replace(file_path)

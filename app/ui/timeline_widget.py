@@ -26,6 +26,53 @@ from app.models.time_block import TimeBlock
 from app.utils.time_utils import minutes_to_time_text, snap_minutes
 from app.validation.validators import sort_blocks
 
+UNASSIGNED_FILL = "#FFFBEB"
+UNASSIGNED_BORDER = "#D97706"
+PC_MARKER_COLOR = "#0F766E"
+COLUMN_GAP = 4
+
+
+def compute_overlap_columns(blocks: list[TimeBlock]) -> dict[str, tuple[int, int]]:
+    """Spalte und Spaltenanzahl je Block, damit sich überlappende Blöcke
+    nebeneinander statt übereinander darstellen lassen."""
+    result: dict[str, tuple[int, int]] = {}
+    timed = []
+    for block in blocks:
+        try:
+            timed.append((block.start_minutes, block.end_minutes, block.id, block))
+        except ValueError:
+            continue
+    timed.sort()
+    cluster: list[tuple[str, int]] = []
+    column_ends: list[int] = []
+    cluster_end = -1
+
+    def flush() -> None:
+        width = max((column for _, column in cluster), default=0) + 1
+        for block_id, column in cluster:
+            result[block_id] = (column, width)
+
+    for start, end, block_id, _block in timed:
+        if cluster and start >= cluster_end:
+            flush()
+            cluster = []
+            column_ends = []
+            cluster_end = -1
+        column = next(
+            (index for index, column_end in enumerate(column_ends) if column_end <= start),
+            None,
+        )
+        if column is None:
+            column = len(column_ends)
+            column_ends.append(end)
+        else:
+            column_ends[column] = end
+        cluster.append((block_id, column))
+        cluster_end = max(cluster_end, end)
+    if cluster:
+        flush()
+    return result
+
 
 class DayTimelineWidget(QWidget):
     create_requested = Signal(str, str)
@@ -53,6 +100,9 @@ class DayTimelineWidget(QWidget):
         self._preview_start: int | None = None
         self._preview_end: int | None = None
         self._selected_block_id: str | None = None
+        self._columns: dict[str, tuple[int, int]] = {}
+        self._pc_first_on: int | None = None
+        self._pc_last_off: int | None = None
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setMinimumWidth(
             self.left_gutter + self.minimum_block_width + self.right_padding
@@ -63,6 +113,7 @@ class DayTimelineWidget(QWidget):
 
     def set_blocks(self, blocks: list[TimeBlock]) -> None:
         self.blocks = sort_blocks(blocks)
+        self._columns = compute_overlap_columns(self.blocks)
         if self._selected_block_id and not any(
             block.id == self._selected_block_id for block in self.blocks
         ):
@@ -76,6 +127,19 @@ class DayTimelineWidget(QWidget):
             for template in templates
             if template.project_number
         }
+        self.update()
+
+    def set_pc_markers(self, first_on: str | None, last_off: str | None) -> None:
+        """Erste Ein- und letzte Ausschaltzeit des PCs als Orientierung (HH:MM)."""
+
+        def minutes(value: str | None) -> int | None:
+            if not value:
+                return None
+            hour, minute = value.split(":")
+            return int(hour) * 60 + int(minute)
+
+        self._pc_first_on = minutes(first_on)
+        self._pc_last_off = minutes(last_off)
         self.update()
 
     def set_project_badge_assignments(self, assignments: dict[str, int]) -> None:
@@ -100,7 +164,9 @@ class DayTimelineWidget(QWidget):
         painter.setRenderHint(QPainter.TextAntialiasing, True)
         painter.fillRect(self.rect(), QColor("#F8FAFD"))
         self._draw_grid(painter)
+        self._draw_pc_marker_lines(painter)
         self._draw_blocks(painter)
+        self._draw_pc_marker_labels(painter)
         self._draw_preview(painter)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
@@ -296,8 +362,12 @@ class DayTimelineWidget(QWidget):
         for block in self.blocks:
             rect = self._rect_for_block(block)
             self._block_rects[block.id] = rect
-            color = QColor(REMARK_COLORS.get(block.remark, "#64748B"))
-            painter.setPen(QPen(color.darker(140), 1))
+            if self._is_unassigned(block):
+                color = QColor(UNASSIGNED_FILL)
+                painter.setPen(QPen(QColor(UNASSIGNED_BORDER), 1.5, Qt.DashLine))
+            else:
+                color = QColor(REMARK_COLORS.get(block.remark, "#64748B"))
+                painter.setPen(QPen(color.darker(140), 1))
             painter.setBrush(color)
             painter.drawRoundedRect(rect, 8, 8)
             if block.id == self._selected_block_id:
@@ -339,7 +409,64 @@ class DayTimelineWidget(QWidget):
         return self.top_padding + round(slot * self.slot_height)
 
     def _rect_for_block(self, block: TimeBlock) -> QRect:
-        return self._rect_for_range(block.start_minutes, block.end_minutes)
+        rect = self._rect_for_range(block.start_minutes, block.end_minutes)
+        column, columns = self._columns.get(block.id, (0, 1))
+        if columns <= 1:
+            return rect
+        width = (rect.width() - COLUMN_GAP * (columns - 1)) / columns
+        left = rect.left() + round(column * (width + COLUMN_GAP))
+        return QRect(left, rect.top(), max(12, round(width)), rect.height())
+
+    @staticmethod
+    def _is_unassigned(block: TimeBlock) -> bool:
+        return (
+            not block.is_break
+            and not block.is_compensation
+            and not block.project_number.strip()
+        )
+
+    def _draw_pc_marker_lines(self, painter: QPainter) -> None:
+        markers = [m for m in (self._pc_first_on, self._pc_last_off) if m is not None]
+        if not markers:
+            return
+        left = self.left_gutter
+        right = self.left_gutter + self._grid_width()
+        painter.save()
+        painter.setPen(QPen(QColor(PC_MARKER_COLOR), 1.5, Qt.DashLine))
+        for minutes in markers:
+            y = self.y_position_for_minutes(minutes)
+            painter.drawLine(left, y, right, y)
+        painter.restore()
+
+    def _draw_pc_marker_labels(self, painter: QPainter) -> None:
+        labels = []
+        if self._pc_first_on is not None:
+            labels.append(
+                (self._pc_first_on, f"PC an {minutes_to_time_text(self._pc_first_on)}")
+            )
+        if self._pc_last_off is not None:
+            labels.append(
+                (self._pc_last_off, f"PC aus {minutes_to_time_text(self._pc_last_off)}")
+            )
+        if not labels:
+            return
+        painter.save()
+        font = painter.font()
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(max(7.0, font.pointSizeF() - 1.5))
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        right = self.left_gutter + self._grid_width() - 6
+        for minutes, text in labels:
+            y = self.y_position_for_minutes(minutes)
+            width = metrics.horizontalAdvance(text) + 12
+            height = metrics.height() + 4
+            rect = QRect(right - width, y - height // 2, width, height)
+            painter.setPen(QPen(QColor(PC_MARKER_COLOR), 1))
+            painter.setBrush(QColor("#F0FDFA"))
+            painter.drawRoundedRect(rect, height / 2, height / 2)
+            painter.drawText(rect, Qt.AlignCenter, text)
+        painter.restore()
 
     def _rect_for_range(self, start_minutes: int, end_minutes: int) -> QRect:
         start_slot = (start_minutes - TIMELINE_START_HOUR * 60) / SLOT_MINUTES
@@ -469,7 +596,9 @@ class DayTimelineWidget(QWidget):
             content_rect.setRight(max(content_rect.left(), badge_rect.left() - 8))
 
         project_name = self._project_name_for_block(block)
-        if badge_rect is None and project_name:
+        if not block.project_number.strip():
+            project_line = "Projekt zuweisen"
+        elif badge_rect is None and project_name:
             project_line = f"{block.project_number} · {project_name}"
         else:
             project_line = project_name or block.project_number
@@ -486,7 +615,7 @@ class DayTimelineWidget(QWidget):
 
     @staticmethod
     def _remark_label_for_block(block: TimeBlock) -> str:
-        return block.custom_remark.strip() or block.remark
+        return block.effective_comment or block.remark
 
     def _draw_elided_block_lines(
         self,
