@@ -137,14 +137,17 @@ Optional ohne neuen EXE-Build: `.\build_installer.ps1 -SkipExeBuild`.
 
 Der Installer wird als Per-User-Setup gebaut und installiert standardmässig nach `%LOCALAPPDATA%\Programs\Messerli Helper`. Die Installer-Dateien landen unter `dist\installer\`. Beim Deinstallieren fragt der Uninstaller, ob der Datenordner gelöscht werden soll; für ein Update mit «Nein» antworten.
 
-### Lokaler Aktualisierungsweg
+### Auto-Updates über GitHub Releases
 
-Diese Sonderversion prüft nicht bei GitHub nach Updates. Der Toolbar-Button `Nach Updates suchen` ist deaktiviert.
+Die App prüft beim Start auf neue veröffentlichte Versionen über GitHub Releases.
+Mit dem Toolbar-Button `Nach Updates suchen` kann die Prüfung manuell gestartet werden.
 
 1. Version zentral in `app/metadata.py` anpassen und einen Eintrag oben in `app/changelog.py` ergänzen (ein Test prüft, dass beide übereinstimmen).
 2. Tests ausführen.
 3. `.\build_installer.ps1` ausführen.
-4. Den Installer aus `dist\installer\MesserliHelper-Setup-X.Y.Z.exe` intern bereitstellen.
+4. Auf GitHub einen Release zum gebauten Commit mit dem Tag `vX.Y.Z` vorbereiten.
+5. Den Installer `dist\installer\MesserliHelper-Setup-X.Y.Z.exe` als Release-Asset hochladen.
+6. Den vollständig vorbereiteten Release veröffentlichen und als neueste Version markieren.
 
 ## Projektstruktur
 

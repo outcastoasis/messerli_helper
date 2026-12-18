@@ -391,7 +391,18 @@ def test_main_window_switches_splitter_orientation_for_narrow_windows(tmp_path) 
     assert window.main_splitter.orientation() == Qt.Horizontal
     assert window.timeline_scroll.horizontalScrollBar().maximum() == 0
 
-    window.resize(920, 800)
+    toolbar_width = sum(
+        widget.sizeHint().width()
+        for widget in (
+            window.brand_widget,
+            window.app_actions_widget,
+            window.date_actions_widget,
+        )
+    ) + 2 * window.toolbar_layout.horizontalSpacing()
+    margins = window.centralWidget().layout().contentsMargins()
+    wide_window_width = toolbar_width + margins.left() + margins.right()
+    window.resize(max(920, wide_window_width), 800)
+    app.processEvents()
     window._update_responsive_layout()
     assert window._toolbar_layout_mode == "wide"
     assert window.main_splitter.sizes()[1] <= window.SIDEBAR_PREFERRED_WIDTH
