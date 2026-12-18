@@ -49,9 +49,13 @@ def test_candidates_round_start_down_and_end_up() -> None:
 
 
 def test_overlapping_appointments_are_all_kept_and_flagged() -> None:
-    existing = [TimeBlock(date=DAY, start_time="08:00", end_time="09:00", project_number="1")]
+    existing = [
+        TimeBlock(date=DAY, start_time="08:00", end_time="09:00", project_number="1")
+    ]
     candidates = build_candidates(
-        DAY, [appointment("08:30", "09:30", "A"), appointment("08:45", "10:00", "B")], existing
+        DAY,
+        [appointment("08:30", "09:30", "A"), appointment("08:45", "10:00", "B")],
+        existing,
     )
     assert [c.title for c in candidates] == ["A", "B"]
     assert all(c.selected for c in candidates)
@@ -75,27 +79,39 @@ def test_canceled_declined_free_long_and_private_rules() -> None:
     assert not by_title["Abgesagt"].selected
     assert not by_title["Abgelehnt"].selected
     assert not by_title["Frei"].selected
-    assert not by_title["Büro"].selected and "länger als 4 Std." in by_title["Büro"].note_text
+    assert (
+        not by_title["Büro"].selected
+        and "länger als 4 Std." in by_title["Büro"].note_text
+    )
     assert by_title["Privat"].selected
     assert "Feiertag" not in by_title  # ganztägig ausgeblendet (Standard)
 
 
 def test_already_imported_appointment_is_not_selectable() -> None:
     item = appointment("10:00", "11:00", entry_id="abc|2026-11-12T10:00")
-    existing = [TimeBlock(date=DAY, start_time="10:00", end_time="11:00", calendar_id=item.entry_id)]
+    existing = [
+        TimeBlock(
+            date=DAY, start_time="10:00", end_time="11:00", calendar_id=item.entry_id
+        )
+    ]
     [candidate] = build_candidates(DAY, [item], existing)
     assert not candidate.selectable and not candidate.selected
 
 
 def test_block_from_candidate_has_title_as_comment_and_no_project() -> None:
-    [candidate] = build_candidates(DAY, [appointment("10:00", "11:00", "Jourfix KKB")], [])
+    [candidate] = build_candidates(
+        DAY, [appointment("10:00", "11:00", "Jourfix KKB")], []
+    )
     block = block_from_candidate(DAY, candidate)
     assert block.comment == "Jourfix KKB"
     assert block.project_number == "" and block.cost_type_code == ""
     assert block.calendar_id
     issues = validate_blocks([block])
     assert [issue.code for issue in issues] == ["assignment_required"]
-    assert issues[0].message == "10:00–11:00 «Jourfix KKB»: Projekt und Kostenart zuweisen."
+    assert (
+        issues[0].message
+        == "10:00–11:00 «Jourfix KKB»: Projekt und Kostenart zuweisen."
+    )
     assert TimeBlock.from_dict(block.to_dict()).calendar_id == block.calendar_id
 
 
@@ -104,7 +120,10 @@ def test_block_from_candidate_has_title_as_comment_and_no_project() -> None:
     [
         ({"ok": False, "error": "no_outlook"}, "klassische Outlook"),
         ({"ok": False, "error": "no_profile"}, "kein Profil"),
-        ({"ok": False, "error": "mailbox_not_found", "stores": ["a@b.ch"]}, "Verfügbar: a@b.ch"),
+        (
+            {"ok": False, "error": "mailbox_not_found", "stores": ["a@b.ch"]},
+            "Verfügbar: a@b.ch",
+        ),
         ({"ok": False, "error": "read_failed", "detail": "Zugriff"}, "Zugriff"),
     ],
 )
@@ -128,9 +147,15 @@ def test_calendar_payload_is_parsed() -> None:
             "mailbox": "max@firma.ch",
             "stores": ["max@firma.ch"],
             "items": {
-                "id": "x|1", "subject": "Jourfix", "start": f"{DAY}T07:30",
-                "end": f"{DAY}T08:00", "all_day": False, "busy": 2, "meeting": 1,
-                "response": 1, "sensitivity": 0,
+                "id": "x|1",
+                "subject": "Jourfix",
+                "start": f"{DAY}T07:30",
+                "end": f"{DAY}T08:00",
+                "all_day": False,
+                "busy": 2,
+                "meeting": 1,
+                "response": 1,
+                "sensitivity": 0,
             },
         }
     )
@@ -142,7 +167,14 @@ def test_calendar_payload_is_parsed() -> None:
 # ------------------------------------------------------------------ PC-Zeiten
 def test_pc_activity_ignores_logoff_before_first_logon() -> None:
     activity = compute_pc_activity(
-        DAY, [("02:49", "off"), ("08:31", "on"), ("13:22", "off"), ("13:23", "on"), ("18:39", "off")],
+        DAY,
+        [
+            ("02:49", "off"),
+            ("08:31", "on"),
+            ("13:22", "off"),
+            ("13:23", "on"),
+            ("18:39", "off"),
+        ],
         is_today=False,
     )
     assert (activity.first_on, activity.last_off) == ("08:31", "18:39")
@@ -150,7 +182,9 @@ def test_pc_activity_ignores_logoff_before_first_logon() -> None:
 
 
 def test_pc_activity_today_still_running() -> None:
-    activity = compute_pc_activity(DAY, [("08:05", "on"), ("12:00", "off"), ("12:30", "on")], is_today=True)
+    activity = compute_pc_activity(
+        DAY, [("08:05", "on"), ("12:00", "off"), ("12:30", "on")], is_today=True
+    )
     assert activity.last_off is None and activity.still_running
     assert activity.summary() == "PC: ab 08:05 (läuft)"
 
@@ -197,9 +231,14 @@ def test_overlapping_blocks_get_side_by_side_columns() -> None:
 def test_assigning_project_keeps_existing_comment() -> None:
     QApplication.instance() or QApplication([])
     template = ProjectTemplate(
-        id="t", project_number="26381.002", display_name="KKB", default_remark="Projektleitung"
+        id="t",
+        project_number="26381.002",
+        display_name="KKB",
+        default_remark="Projektleitung",
     )
-    block = TimeBlock(date=DAY, start_time="10:00", end_time="11:00", comment="Jourfix KKB")
+    block = TimeBlock(
+        date=DAY, start_time="10:00", end_time="11:00", comment="Jourfix KKB"
+    )
     dialog = BlockEditorDialog(block, [template], AppPreferences(), is_new=False)
 
     dialog._apply_template_by_id("t")
@@ -216,9 +255,15 @@ def test_settings_pages_and_view_options_hide_tiles(tmp_path) -> None:
     storage = JsonStorage(tmp_path)
     window = MainWindow(DayService(storage))
     dialog = SettingsDialog(
-        window.preferences, window.credential_service, tmp_path, window, start_page=PAGE_VIEW
+        window.preferences,
+        window.credential_service,
+        tmp_path,
+        window,
+        start_page=PAGE_VIEW,
     )
-    assert [dialog.navigation.item(i).text() for i in range(dialog.navigation.count())] == list(PAGES)
+    assert [
+        dialog.navigation.item(i).text() for i in range(dialog.navigation.count())
+    ] == list(PAGES)
     assert dialog.pages.currentIndex() == PAGES.index(PAGE_VIEW)
 
     dialog.show_web_tile_checkbox.setChecked(False)
@@ -238,8 +283,8 @@ def test_changelog_top_entry_matches_app_version() -> None:
     from app import __version__
     from app.changelog import CHANGELOG, changelog_html
 
-    assert CHANGELOG[0].version == __version__ == "1.3.0"
-    assert "Version 1.3.0" in changelog_html()
+    assert CHANGELOG[0].version == __version__
+    assert f"Version {__version__}" in changelog_html()
 
 
 def test_about_page_shows_changelog(tmp_path) -> None:

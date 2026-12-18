@@ -17,6 +17,13 @@ class ChangelogEntry:
 
 CHANGELOG: tuple[ChangelogEntry, ...] = (
     ChangelogEntry(
+        "1.3.1",
+        "18.12.2026",
+        (
+            "Automatische GitHub-Updates für öffentliche Releases aktiviert.",
+        ),
+    ),
+    ChangelogEntry(
         "1.3.0",
         "13.11.2026",
         (
